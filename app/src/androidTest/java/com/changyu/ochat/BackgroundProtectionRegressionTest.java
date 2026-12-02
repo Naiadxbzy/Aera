@@ -60,6 +60,8 @@ public class BackgroundProtectionRegressionTest {
   Context context=InstrumentationRegistry.getInstrumentation().getTargetContext();boolean before=BackgroundProtection.exempt(context);
   assertThrows(SecurityException.class,()->new ShizukuPowerService(context).setExempt(true,false));
   assertThrows(SecurityException.class,()->new ShizukuPowerService().setExempt(true,false));
+  assertThrows(SecurityException.class,()->new ShizukuPowerService(context).setDataSaverExempt(true,false));
+  assertThrows(SecurityException.class,()->new ShizukuPowerService().setDataSaverExempt(true,false));
   assertEquals(before,BackgroundProtection.exempt(context));
  }
 }

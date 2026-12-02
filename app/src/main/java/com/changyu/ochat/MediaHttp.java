@@ -28,7 +28,9 @@ final class MediaHttp {
     private static final OkHttpClient CLIENT = new OkHttpClient.Builder()
             .connectTimeout(25, TimeUnit.SECONDS).readTimeout(10, TimeUnit.MINUTES)
             .writeTimeout(1, TimeUnit.MINUTES).callTimeout(15, TimeUnit.MINUTES)
+            .pingInterval(25, TimeUnit.SECONDS)
             .retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false).build();
+    static int pingIntervalMillis() { return CLIENT.pingIntervalMillis(); }
     private final HttpUrl origin;
     private final String key, protocol;
     private final ChatApiClient.CancellationHandle cancel;

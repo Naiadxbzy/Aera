@@ -81,6 +81,7 @@ final class ResponseStream {
     break;
    case "response.completed":
    case "response.incomplete":
+   case "response.cancelled":
     if(response!=null){
      if(ApiFailure.isProviderError(response,response.optString("status")))throw new IOException(ApiFailure.provider(data));
      JSONArray finalOutput=response.optJSONArray("output");

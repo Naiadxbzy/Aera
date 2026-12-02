@@ -64,4 +64,50 @@ public class BackgroundGenerationRegressionTest {
  }
  @Test public void generationSurvivesBackgroundAndActivityRecreation()throws Exception{run(false);}
  @Test public void stopKeepsPartialTextExactlyOnce()throws Exception{run(true);}
+ @Test public void returningToForegroundRendersAllMessagesPersistedWhileBackgrounded()throws Exception{
+  Context context=InstrumentationRegistry.getInstrumentation().getTargetContext();SharedPreferences prefs=context.getSharedPreferences("chat",0);
+  Map<String,?> backup=new HashMap<>(prefs.getAll());Transport transport=new Transport();
+  ChatGenerationService.Run[] request=new ChatGenerationService.Run[1];
+  try{
+   JSONObject session=new JSONObject().put("id","bg-sync-test").put("title","sync").put("messages",new JSONArray());
+   prefs.edit().clear().putString("sessions",new JSONArray().put(session).toString()).putString("currentSessionId","bg-sync-test").commit();
+   try(ActivityScenario<MainActivity> scenario=ActivityScenario.launch(MainActivity.class)){
+    scenario.onActivity(activity->{
+     ChatGenerationService.Run run=new ChatGenerationService.Run("bg-sync-test","mock","default",1234);
+     run.client=transport;run.base="https://unused.invalid/v1";run.key="test";run.protocol=ChatApiClient.CHAT_COMPLETIONS;
+     run.history=new JSONArray();run.session=session;request[0]=run;ChatGenerationService.launch(activity,run);
+    });
+    assertTrue(transport.started.await(5,TimeUnit.SECONDS));
+    scenario.moveToState(Lifecycle.State.CREATED);
+    transport.callback.onDelta("第一条后台回复");
+    transport.callback.onDone();
+    long until=android.os.SystemClock.uptimeMillis()+5000;
+    while(ChatGenerationService.active()!=null&&android.os.SystemClock.uptimeMillis()<until)Thread.sleep(25);
+    // Simulate a second message completing while Activity remained stopped in background.
+    JSONArray stored=new JSONArray(prefs.getString("sessions","[]"));
+    stored.getJSONObject(0).getJSONArray("messages")
+     .put(new JSONObject().put("id","queued-user").put("user",true).put("text","排队提问").put("timestamp",1235))
+     .put(new JSONObject().put("id","queued-reply").put("user",false).put("text","第二条后台回复").put("timestamp",1236));
+    prefs.edit().putString("sessions",stored.toString()).commit();
+    scenario.moveToState(Lifecycle.State.RESUMED);
+    InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+    scenario.onActivity(activity->{
+     android.view.View root=activity.findViewById(android.R.id.content);
+     assertNotNull(root.findViewWithTag("message:"+request[0].id));
+     assertNotNull(root.findViewWithTag("message:queued-user"));
+     assertNotNull(root.findViewWithTag("message:queued-reply"));
+    });
+   }
+  }finally{
+   if(ChatGenerationService.active()!=null){ChatGenerationService.stop(context,ChatGenerationService.active());Thread.sleep(200);}
+   SharedPreferences.Editor editor=prefs.edit().clear();
+   for(Map.Entry<String,?> item:backup.entrySet()){
+    Object value=item.getValue();String key=item.getKey();
+    if(value instanceof String)editor.putString(key,(String)value);else if(value instanceof Boolean)editor.putBoolean(key,(Boolean)value);
+    else if(value instanceof Integer)editor.putInt(key,(Integer)value);else if(value instanceof Long)editor.putLong(key,(Long)value);
+    else if(value instanceof Float)editor.putFloat(key,(Float)value);else if(value instanceof Set)editor.putStringSet(key,(Set<String>)value);
+   }
+   editor.commit();
+  }
+ }
 }

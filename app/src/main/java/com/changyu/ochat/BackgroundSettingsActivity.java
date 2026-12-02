@@ -18,7 +18,7 @@ import androidx.appcompat.widget.SwitchCompat;
 public final class BackgroundSettingsActivity extends AppCompatActivity {
  private ThemePalette palette;
  private TextView systemState,shizukuState,result;
- private View apply,remove;
+ private View apply,remove,rootApply,rootRemove;
  private ShizukuBackgroundController shizuku;
  @Override protected void onCreate(Bundle state){
   ThemePalette.applyActivityTheme(this);super.onCreate(state);palette=ThemePalette.resolve(this);
@@ -45,35 +45,55 @@ public final class BackgroundSettingsActivity extends AppCompatActivity {
   systemState=detail(ordinary,"");systemState.setTag("background-system-state");
   button(ordinary,"省电优化设置",()->open(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)));
   button(ordinary,"应用后台与电池设置",()->open(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:"+getPackageName()))));
+  button(ordinary,"应用后台流量设置",()->open(new Intent(Settings.ACTION_IGNORE_BACKGROUND_DATA_RESTRICTIONS_SETTINGS,Uri.parse("package:"+getPackageName()))));
   button(ordinary,"生成通知设置",()->{
    Intent intent=Build.VERSION.SDK_INT>=26?new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE,getPackageName()):new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:"+getPackageName()));
    open(intent);
   });
   detail(ordinary,"在系统中将 Aera 设为“不受限制”，允许后台运行；部分系统还需允许自启动，并在最近任务中锁定。");
+  LinearLayout reconnect=card(body,"断线续接");
+  SwitchCompat resumable=new SwitchCompat(this);resumable.setText("OpenAI 断线续接");resumable.setTextSize(16);
+  resumable.setTextColor(palette.ink);resumable.setMinHeight(dp(52));resumable.setTag("background-openai-resumable");
+  resumable.setChecked(BackgroundProtection.resumableResponses(this));
+  resumable.setOnCheckedChangeListener((button,checked)->getSharedPreferences("chat",MODE_PRIVATE)
+   .edit().putBoolean(BackgroundProtection.RESUMABLE_RESPONSES,checked).apply());
+  reconnect.addView(resumable,new LinearLayout.LayoutParams(-1,-2));
+  detail(reconnect,"仅适用于 OpenAI 官方 Responses API。开启后，OpenAI 会暂时保存响应，连接恢复时可以接着接收已开始的生成。修改后对新请求生效。");
   LinearLayout elevated=card(body,"Shizuku 增强");
   shizukuState=detail(elevated,"");shizukuState.setTag("background-shizuku-state");
-  detail(elevated,"授权后仅将 Aera 加入系统省电豁免，减少熄屏暂停联网。不修改其他应用或全局省电策略。");
-  apply=button(elevated,"授权并开启省电豁免",()->confirm(true));apply.setTag("background-shizuku-apply");
-  remove=button(elevated,"撤销 Aera 添加的豁免",()->confirm(false));remove.setTag("background-shizuku-remove");
+  detail(elevated,"为 Aera 开启省电和流量节省豁免，减少熄屏或使用计费网络时的连接限制。");
+  apply=button(elevated,"通过 Shizuku 开启豁免",()->confirm(true,false));apply.setTag("background-shizuku-apply");
+  remove=button(elevated,"通过 Shizuku 撤销 Aera 添加的豁免",()->confirm(false,false));remove.setTag("background-shizuku-remove");
   button(elevated,"打开 Shizuku",this::openShizuku);
   button(elevated,"安装与启动指南",()->SafeLinks.open(this,"https://shizuku.rikka.app/guide/setup/"));
-  result=detail(elevated,"");result.setTag("background-operation-result");result.setVisibility(View.GONE);
-  detail(body,"增强可能增加生成期间的耗电。没有任务时不额外保活；强制停止、实际断网、服务端断开及系统运行时限仍可能中断回复。已生成内容会保存，不自动重发计费请求。");
+  LinearLayout rootAccess=card(body,"Root 备用方式");
+  detail(rootAccess,"设备已 Root 时，可以用权限管理器授予 Aera 权限并修改同样的两项豁免。");
+  rootApply=button(rootAccess,"通过 Root 开启豁免",()->confirm(true,true));rootApply.setTag("background-root-apply");
+  rootRemove=button(rootAccess,"通过 Root 撤销 Aera 添加的豁免",()->confirm(false,true));rootRemove.setTag("background-root-remove");
+  detail(body,"后台生成可能增加耗电。系统回收、强制停止、实际断网或服务端中断时，恢复能力取决于供应商和设备。已收到的内容会保存。");
+  result=detail(root,"");result.setPadding(dp(18),dp(4),dp(18),dp(6));
+  result.setTag("background-operation-result");result.setVisibility(View.GONE);
   scroll.addView(body);root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));ScreenInsets.apply(this,root);return root;
  }
- private void confirm(boolean enabled){
+ private void confirm(boolean enabled,boolean root){
   if(shizuku==null||shizuku.busy())return;
-  TextView explanation=UiStyle.text(this,enabled?"将通过 Shizuku 修改 Aera 自身的省电豁免。系统可能弹出授权请求，设置后会重新检查实际状态。":"仅撤销 Aera 此前新增的豁免；熄屏后联网可能再次受到限制。",15,palette.ink,false);
-  new PanelDialog(this,enabled?"开启省电豁免":"撤销省电豁免","",explanation).compact()
-   .action(AlertDialog.BUTTON_NEGATIVE,"取消",null).action(AlertDialog.BUTTON_POSITIVE,enabled?"开启":"撤销",()->shizuku.apply(enabled)).show();
+  String method=root?"Root":"Shizuku";
+  String message=enabled?"将通过 "+method+" 为 Aera 开启省电和流量节省豁免。权限管理器可能弹出授权请求。"
+   :"将通过 "+method+" 撤销 Aera 此前添加的豁免。熄屏或使用计费网络时，后台联网可能再次受限。";
+  TextView explanation=UiStyle.text(this,message,15,palette.ink,false);
+  new PanelDialog(this,enabled?"开启后台豁免":"撤销后台豁免","",explanation).compact()
+   .action(AlertDialog.BUTTON_NEGATIVE,"取消",null).action(AlertDialog.BUTTON_POSITIVE,enabled?"开启":"撤销",()->shizuku.applyEnhanced(enabled,root)).show();
  }
  private void refresh(){
   if(systemState==null||isDestroyed())return;
   systemState.setText(BackgroundProtection.status(this));
   boolean busy=shizuku!=null&&shizuku.busy();
   shizukuState.setText(getString(R.string.background_shizuku_status,busy?"正在处理…\n":"",ShizukuBackgroundController.state(),BackgroundProtection.exempt(this)?"省电豁免已生效":"省电豁免未生效"));
-  apply.setEnabled(!busy);apply.setAlpha(busy?.5f:1f);
-  remove.setVisibility(BackgroundProtection.owned(this)?View.VISIBLE:View.GONE);remove.setEnabled(!busy);
+  boolean canRemove=BackgroundProtection.owned(this)||BackgroundProtection.dataSaverOwned(this);
+  for(View button:new View[]{apply,remove,rootApply,rootRemove}){
+   button.setEnabled(!busy);button.setAlpha(busy?.5f:1f);
+  }
+  remove.setVisibility(canRemove?View.VISIBLE:View.GONE);rootRemove.setVisibility(canRemove?View.VISIBLE:View.GONE);
  }
  private void open(Intent intent){try{startActivity(intent);}catch(android.content.ActivityNotFoundException|SecurityException failure){result.setText(R.string.background_system_page_missing);result.setVisibility(View.VISIBLE);}}
  private void openShizuku(){

@@ -32,6 +32,7 @@ final class ConversationBackup {
      if(input==null){
       String payload=null;try{payload=AttachmentSnapshots.read(context,d);}catch(InterruptedIOException cancelled){throw cancelled;}catch(IOException missingSnapshot){}
       if(AttachmentSnapshots.isPdfPayload(payload))input=new FileInputStream(AttachmentSnapshots.pdfData(context,payload).file);
+      else if(AttachmentSnapshots.isImagePayload(payload))input=new FileInputStream(AttachmentSnapshots.imageData(context,d,payload).file);
       else if(payload!=null){String type=AttachmentBatch.part(d,payload,ChatApiClient.RESPONSES).optString("type");
        if("input_file".equals(type)||"image_url".equals(type))input=new android.util.Base64InputStream(new ByteArrayInputStream(payload.substring(payload.indexOf(',')+1).getBytes(StandardCharsets.US_ASCII)),Base64.DEFAULT);
        else input=new ByteArrayInputStream(payload.getBytes(StandardCharsets.UTF_8));}
@@ -70,7 +71,7 @@ final class ConversationBackup {
    File folder=new File(context.getFilesDir(),"imported_attachments");if(!folder.exists()&&!folder.mkdirs())throw new IOException("无法创建附件目录");
    walk(sessions,d->{
     d.remove("payloadSnapshotFile");d.remove("payloadSnapshotChars");d.remove("restoredCopy");d.remove("importedCopy");
-    if(AttachmentSnapshots.isPdfPayload(d.optString("payloadSnapshot")))d.remove("payloadSnapshot");
+    if(AttachmentSnapshots.isFilePayload(d.optString("payloadSnapshot")))d.remove("payloadSnapshot");
     String path=d.optString("backupFile");if(path.isEmpty())return;File spool=files.get(path);if(spool==null){d.put("backupUnavailable",true);return;}String content=restored.get(path);
     if(content==null){String original=d.optString("displayName","attachment"),ext=original.contains(".")?original.substring(original.lastIndexOf('.')):"";if(!ext.matches("\\.[a-zA-Z0-9]{1,10}"))ext="";
      File file=new File(folder,UUID.randomUUID()+ext);created.add(file);try(InputStream in=new FileInputStream(spool);OutputStream out=new FileOutputStream(file)){copy(in,out,MAX_FILE);}content=FileProvider.getUriForFile(context,context.getPackageName()+".attachments",file).toString();restored.put(path,content);}

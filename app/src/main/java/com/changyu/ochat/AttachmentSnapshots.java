@@ -11,13 +11,23 @@ final class AttachmentSnapshots {
  static final int INLINE_CHARS=128*1024, MAX_PAYLOAD_CHARS=2*1024*1024;
  static long requestCharacterLimit(){return Math.max(2L*1024*1024,Math.min(12L*1024*1024,Runtime.getRuntime().maxMemory()/32));}
  static final long ORPHAN_GRACE_MILLIS=24L*60*60*1000;
- private static final String KEY_PATTERN="[a-f0-9-]{36}\\.(?:payload|pdf)";
+ private static final String KEY_PATTERN="[a-f0-9-]{36}\\.(?:payload|pdf|img)";
  static final String PDF_MARKER="\u0000OChatPdf:";
+ static final String IMAGE_MARKER="\u0000OChatImg:";
  static boolean isPdfPayload(String payload){return payload!=null&&payload.startsWith(PDF_MARKER);}
+ static boolean isImagePayload(String payload){return payload!=null&&payload.startsWith(IMAGE_MARKER);}
+ static boolean isFilePayload(String payload){return isPdfPayload(payload)||isImagePayload(payload);}
  static FileAttachmentData pdfData(Context context,String payload)throws IOException{
   if(!isPdfPayload(payload))throw new IOException("PDF 引用无效");
   File file=resolve(context,payload.substring(PDF_MARKER.length()));if(!file.getName().endsWith(".pdf")||!file.isFile())throw new IOException("PDF 快照不可用，请重新添加");
   return new FileAttachmentData(file,"application/pdf",true);
+ }
+ static FileAttachmentData imageData(Context context,JSONObject descriptor,String payload)throws IOException{
+  if(!isImagePayload(payload))throw new IOException("图片引用无效");
+  File file=resolve(context,payload.substring(IMAGE_MARKER.length()));if(!file.getName().endsWith(".img")||!file.isFile())throw new IOException("图片快照不可用，请重新添加");
+  String mime=AttachmentBatch.resolveImageMime(file,descriptor==null?"":descriptor.optString("mime"),descriptor==null?"":descriptor.optString("displayName"));
+  if(!mime.startsWith("image/")||AttachmentBatch.isSvg(mime,descriptor==null?"":descriptor.optString("displayName")))throw new IOException("图片格式无效，请重新添加");
+  return new FileAttachmentData(file,mime,true);
  }
  static String capturePdf(Context context,JSONObject descriptor,InputStream input)throws Exception{
   if(input==null)throw new IOException("PDF 无法读取");
@@ -29,7 +39,25 @@ final class AttachmentSnapshots {
    if(!new String(header,0,count,StandardCharsets.ISO_8859_1).contains("%PDF-"))throw new IOException("文件不是可识别的 PDF，请检查格式");source.reset();
    try(OutputStream output=new FileOutputStream(partial)){byte[] buffer=new byte[16384];while((n=source.read(buffer))!=-1){checkCancelled();output.write(buffer,0,n);}}
    checkCancelled();if(!partial.renameTo(target))throw new IOException("无法保存 PDF");
-   descriptor.put(FILE,key).remove("payloadSnapshot");descriptor.remove(CHARS);keepAlive(descriptor);saved=true;return PDF_MARKER+key;
+   String previous=descriptor.optString(FILE);
+   descriptor.put(FILE,key).remove("payloadSnapshot");descriptor.remove(CHARS);keepAlive(descriptor);saved=true;if(!key.equals(previous))delete(context,previous);return PDF_MARKER+key;
+  }finally{partial.delete();if(!saved)target.delete();}
+ }
+ static String captureImage(Context context,JSONObject descriptor,InputStream input)throws Exception{
+  if(input==null)throw new IOException("图片无法读取");
+  File directory=folder(context);if(!directory.isDirectory()&&!directory.mkdirs())throw new IOException("无法保存图片");
+  String key=UUID.randomUUID()+".img";File target=new File(directory,key),partial=new File(directory,key+".part");boolean saved=false;
+  try{
+   BufferedInputStream source=new BufferedInputStream(input);source.mark(64);byte[] header=new byte[64];int count=0,n;
+   while(count<header.length&&(n=source.read(header,count,header.length-count))!=-1){checkCancelled();count+=n;}
+   if(count==0)throw new IOException("图片文件为空");
+   String mime=AttachmentBatch.sniffImageMime(header,count,descriptor.optString("mime"),descriptor.optString("displayName"));
+   if(!mime.startsWith("image/")||AttachmentBatch.isSvg(mime,descriptor.optString("displayName")))throw new IOException("文件不是可识别的图片格式");
+   source.reset();
+   try(OutputStream output=new FileOutputStream(partial)){byte[] buffer=new byte[16384];while((n=source.read(buffer))!=-1){checkCancelled();output.write(buffer,0,n);}}
+   checkCancelled();if(!partial.renameTo(target))throw new IOException("无法保存图片");
+   String previous=descriptor.optString(FILE);
+   descriptor.put("mime",mime).put("type","image").put(FILE,key).remove("payloadSnapshot");descriptor.remove(CHARS);keepAlive(descriptor);saved=true;if(!key.equals(previous))delete(context,previous);return IMAGE_MARKER+key;
   }finally{partial.delete();if(!saved)target.delete();}
  }
  // Weak leases protect unsent/being-read descriptors without retaining an Activity or draft forever.
@@ -63,6 +91,7 @@ final class AttachmentSnapshots {
  static void capture(Context context,JSONObject descriptor,String payload)throws Exception{
   if(payload==null||AttachmentBatch.isFailure(payload))throw new IOException("附件内容尚未准备好");
   if(isPdfPayload(payload)){pdfData(context,payload);descriptor.put(FILE,payload.substring(PDF_MARKER.length()));descriptor.remove("payloadSnapshot");descriptor.remove(CHARS);keepAlive(descriptor);return;}
+  if(isImagePayload(payload)){imageData(context,descriptor,payload);descriptor.put(FILE,payload.substring(IMAGE_MARKER.length()));descriptor.remove("payloadSnapshot");descriptor.remove(CHARS);keepAlive(descriptor);return;}
   String previous=descriptor.optString(FILE);
   if(payload.length()<=INLINE_CHARS){
    descriptor.put("payloadSnapshot",payload);descriptor.remove(FILE);descriptor.remove(CHARS);delete(context,previous);return;
@@ -80,12 +109,13 @@ final class AttachmentSnapshots {
  static String read(Context context,JSONObject descriptor)throws IOException{
   if(descriptor.has("payloadSnapshot")){
    String payload=descriptor.optString("payloadSnapshot");
-   if(payload.length()>MAX_PAYLOAD_CHARS&&!payload.startsWith("data:application/pdf;base64,"))throw oversized();
+   if(payload.length()>MAX_PAYLOAD_CHARS&&!payload.startsWith("data:application/pdf;base64,")&&!payload.startsWith("data:image/"))throw oversized();
    return payload;
   }
   String key=descriptor.optString(FILE);if(key.isEmpty())return null;
   keepAlive(descriptor);File file=resolve(context,key);if(!file.isFile())throw new IOException("已保存的附件内容不可用，请重新添加附件");
   if(key.endsWith(".pdf"))return PDF_MARKER+key;
+  if(key.endsWith(".img"))return IMAGE_MARKER+key;
   if(file.length()>MAX_PAYLOAD_CHARS&&AttachmentBatch.isPdf(descriptor.optString("mime"),descriptor.optString("displayName"))){
    try(InputStream legacy=new BufferedInputStream(new FileInputStream(file))){
     byte[] prefix="data:application/pdf;base64,".getBytes(StandardCharsets.US_ASCII);
@@ -96,6 +126,20 @@ final class AttachmentSnapshots {
    }catch(Exception invalid){
     if(invalid instanceof IOException)throw (IOException)invalid;
     throw new IOException("旧版 PDF 快照不可读取",invalid);
+   }
+  }
+  if(file.length()>MAX_PAYLOAD_CHARS&&AttachmentBatch.isRasterImage(descriptor.optString("mime"),descriptor.optString("displayName"))){
+   try(InputStream legacy=new BufferedInputStream(new FileInputStream(file))){
+    StringBuilder prefix=new StringBuilder();int ch;
+    while(prefix.length()<140&&(ch=legacy.read())!=-1){prefix.append((char)ch);if(ch==',')break;}
+    String header=prefix.toString();
+    if(!header.startsWith("data:image/")||!header.endsWith(";base64,"))throw oversized();
+    try(InputStream decoded=new android.util.Base64InputStream(legacy,android.util.Base64.DEFAULT)){
+     return captureImage(context,descriptor,decoded);
+    }
+   }catch(Exception invalid){
+    if(invalid instanceof IOException)throw (IOException)invalid;
+    throw new IOException("旧版图片快照不可读取",invalid);
    }
   }
   try(Reader input=new InputStreamReader(new FileInputStream(file),StandardCharsets.UTF_8)){

@@ -22,7 +22,8 @@ final class ShizukuBackgroundController implements AutoCloseable {
  private final ExecutorService worker=Executors.newSingleThreadExecutor();
  private final Shizuku.UserServiceArgs args;
  private boolean closed,binding,running,requesting,busy;
- private boolean enable;
+ private boolean enable,includeDataSaver;
+ private interface Setting {int change(boolean enabled,boolean allowRemoval)throws Exception;}
  private final Shizuku.OnBinderReceivedListener received=()->changed();
  private final Shizuku.OnBinderDeadListener dead=()->main.post(()->{
   if(busy&&!running){finish("Shizuku 已断开，请启动后重试");}else changed();
@@ -38,23 +39,9 @@ final class ShizukuBackgroundController implements AutoCloseable {
   @Override public void onServiceConnected(ComponentName name,IBinder binder){
    main.post(()->{
     if(closed||!binding||running)return;
-    main.removeCallbacks(timeout);running=true;
-    worker.execute(()->{
-     String message;
-     try{
-      if(!authorized())throw new SecurityException("Shizuku 授权已失效，请重新授权");
-      int result=IBackgroundPowerService.Stub.asInterface(binder).setExempt(enable,BackgroundProtection.owned(context));
-      if(result==PowerExemption.ADDED){
-       if(!BackgroundProtection.device(context).edit().putBoolean(BackgroundProtection.OWNED,true).commit())throw new IllegalStateException("豁免已应用，但本机撤销记录保存失败，请使用系统省电设置管理");
-      }else if(!enable&&!BackgroundProtection.device(context).edit().remove(BackgroundProtection.OWNED).commit()){
-       throw new IllegalStateException("豁免已撤销，但本机记录保存失败，请重新打开页面检查");
-      }
-      boolean verified=BackgroundProtection.exempt(context);
-      message=verified==enable?(enable?(result==PowerExemption.ADDED?"已开启 Shizuku 省电豁免":"系统已开启省电豁免，无需重复设置"):"已撤销由 Aera 添加的省电豁免"):"系统状态与操作结果不一致，请在系统省电设置中检查";
-     }catch(Exception failure){message="Shizuku 设置失败："+ApiFailure.local(failure);}
-     final String result=message;
-     main.post(()->{running=false;finish(result);if(closed)worker.shutdown();});
-    });
+    main.removeCallbacks(timeout);
+    IBackgroundPowerService service=IBackgroundPowerService.Stub.asInterface(binder);
+    runOperation(false,service::setExempt,service::setDataSaverExempt);
    });
   }
   @Override public void onServiceDisconnected(ComponentName name){main.post(()->{if(busy&&!running)finish("Shizuku 服务已断开，请重试");});}
@@ -62,7 +49,7 @@ final class ShizukuBackgroundController implements AutoCloseable {
  ShizukuBackgroundController(Context context,Listener listener){
   this.context=context.getApplicationContext();this.listener=listener;
   args=new Shizuku.UserServiceArgs(new ComponentName(this.context,ShizukuPowerService.class))
-   .tag("ochat.background.power."+android.os.Process.myUid()).version(1).daemon(false).processNameSuffix("background_power");
+   .tag("ochat.background.power."+android.os.Process.myUid()).version(2).daemon(false).processNameSuffix("background_power");
   Shizuku.addBinderReceivedListenerSticky(received);
   Shizuku.addBinderDeadListener(dead);Shizuku.addRequestPermissionResultListener(permission);
  }
@@ -74,17 +61,64 @@ final class ShizukuBackgroundController implements AutoCloseable {
   try{return "Shizuku 已授权 · "+(Shizuku.getUid()==0?"Root":"ADB");}catch(RuntimeException error){return "Shizuku 状态不可用";}
  }
  boolean busy(){return busy;}
- void apply(boolean enabled){
+ void apply(boolean enabled){apply(enabled,false,false);}
+ void applyEnhanced(boolean enabled,boolean root){apply(enabled,true,root);}
+ private void apply(boolean enabled,boolean dataSaver,boolean root){
   if(closed||busy)return;
-  if(!available()){listener.result("请先安装并启动 Shizuku v13 或更新版本");changed();return;}
-  if(!enabled&&!BackgroundProtection.owned(context)){listener.result("此豁免不是由 Aera 添加，请在系统省电设置中管理");return;}
+  if(!root&&!available()){listener.result("请先安装并启动 Shizuku v13 或更新版本");changed();return;}
+  if(!enabled&&!BackgroundProtection.owned(context)&&(!dataSaver||!BackgroundProtection.dataSaverOwned(context))){
+   listener.result("没有可由 Aera 撤销的豁免，请在系统设置中管理");return;
+  }
   if(!OPERATION.compareAndSet(false,true)){listener.result("另一个后台设置操作正在处理中，请稍后重试");return;}
-  enable=enabled;busy=true;changed();
+  enable=enabled;includeDataSaver=dataSaver;busy=true;changed();
+  if(root){
+   int uid=context.getApplicationInfo().uid;
+   PowerExemption.Command command=args->BackgroundPowerCommand.root(uid,args);
+   runOperation(true,(on,owned)->PowerExemption.change(on,owned,command),
+    (on,owned)->DataSaverExemption.change(uid,on,owned,command));
+   return;
+  }
   try{
    if(authorized())bind();
    else if(Shizuku.shouldShowRequestPermissionRationale())finish("Shizuku 授权被拒绝，请在 Shizuku 的已授权应用中允许 Aera 后重试");
    else {requesting=true;Shizuku.requestPermission(REQUEST);}
   }catch(RuntimeException failure){finish("无法请求 Shizuku："+ApiFailure.local(failure));}
+ }
+ private void runOperation(boolean root,Setting power,Setting dataSaver){
+  running=true;
+  worker.execute(()->{
+   String message;
+   try{
+    if(root)BackgroundPowerCommand.verifyRoot();
+    else if(!authorized())throw new SecurityException("Shizuku 授权已失效，请重新授权");
+    String powerResult=updateSetting("省电豁免",BackgroundProtection.OWNED,power);
+    String dataResult=includeDataSaver?updateSetting("流量节省豁免",BackgroundProtection.DATA_SAVER_OWNED,dataSaver):"";
+    message=powerResult.isEmpty()?dataResult:dataResult.isEmpty()?powerResult:powerResult+"\n"+dataResult;
+   }catch(Exception failure){
+    message=(root?"Root":"Shizuku")+" 设置失败："+ApiFailure.local(failure);
+   }
+   final String result=message;
+   main.post(()->{running=false;finish(result);if(closed)worker.shutdown();});
+  });
+ }
+ private String updateSetting(String label,String key,Setting setting){
+  android.content.SharedPreferences preferences=BackgroundProtection.device(context);
+  boolean owned=preferences.getBoolean(key,false);
+  if(!enable&&!owned)return "";
+  try{
+   int changed=setting.change(enable,owned);
+   boolean recorded=true;
+   if(changed==PowerExemption.ADDED)recorded=preferences.edit().putBoolean(key,true).commit();
+   else if(!enable)recorded=preferences.edit().remove(key).commit();
+   if(!recorded)return label+"已修改，本机撤销记录保存失败，请在系统设置中管理";
+   if(BackgroundProtection.OWNED.equals(key)&&BackgroundProtection.exempt(context)!=enable){
+    return "系统省电状态与操作结果不同，请在系统设置中检查";
+   }
+   if(enable)return changed==PowerExemption.ADDED?"已开启"+label:label+"已开启";
+   return "已撤销由 Aera 添加的"+label;
+  }catch(Exception failure){
+   return label+"设置失败："+ApiFailure.local(failure);
+  }
  }
  private void bind(){
   if(closed)return;

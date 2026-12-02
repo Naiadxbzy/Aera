@@ -52,7 +52,9 @@ public class MainActivity extends AppCompatActivity {
    try{run.configuredModel=new JSONObject().put("id",request.imageTool.model).put("displayName",request.imageTool.model);}
    catch(JSONException ignored){run.configuredModel=new JSONObject();}
   }else{
-   run.configuredModel=ModelCapabilities.find(activeProvider(),request.modelId);
+   JSONObject selectedProvider=activeProvider();
+   run.providerId=selectedProvider.optString("id");
+   run.configuredModel=ModelCapabilities.find(selectedProvider,request.modelId);
   }
   try{
    if(Build.VERSION.SDK_INT>=33&&androidx.core.content.ContextCompat.checkSelfPermission(this,android.Manifest.permission.POST_NOTIFICATIONS)!=android.content.pm.PackageManager.PERMISSION_GRANTED&&!prefs.getBoolean("askedGenerationNotifications",false)){
@@ -132,7 +134,7 @@ public class MainActivity extends AppCompatActivity {
   if(session!=null&&run.sessionId.equals(visibleSession)&&visibleLatest){
    JSONArray messages=session.optJSONArray("messages");
    int index=MessageEdits.indexOf(messages,run.id),size=messages==null?0:messages.length();
-   if(generationBody!=null&&run.id.equals(generationBody.messageId())&&index>=0&&index==visibleEnd){
+   if(generationBody!=null&&run.id.equals(generationBody.messageId())&&index>=0&&index==visibleEnd&&size==index+1){
     LinearLayout row=activeReply.visibleRow,box=(LinearLayout)row.getChildAt(0);
     codeViewStates.put(run.id,generationBody.codeState());
     View progress=box.findViewWithTag("generation-status");
@@ -884,8 +886,8 @@ public class MainActivity extends AppCompatActivity {
   if(!preflight(false,activeImageTool,this::sendMessage))return;
   String sent=text.isEmpty()?"已添加附件":text;JSONArray descriptors=new JSONArray();
   long inlineCharacters=0;
-  try{for(JSONObject d:pendingAttachments){JSONObject copy=new JSONObject(d.toString());String payload=preparedAttachments.get(d.optString("uri"));if(payload!=null&&!AttachmentSnapshots.has(copy))copy.put("payloadSnapshot",payload);
-    if(payload!=null&&!AttachmentSnapshots.isPdfPayload(payload))inlineCharacters+=payload.length();
+  try{for(JSONObject d:pendingAttachments){JSONObject copy=new JSONObject(d.toString());String payload=preparedAttachments.get(d.optString("uri"));if(payload!=null&&!AttachmentSnapshots.has(copy)&&!AttachmentSnapshots.isFilePayload(payload))copy.put("payloadSnapshot",payload);
+    if(payload!=null&&!AttachmentSnapshots.isFilePayload(payload))inlineCharacters+=payload.length();
     descriptors.put(copy);
    }
   }catch(JSONException invalid){Toast.makeText(this,"附件无法保存，请重新选择。",Toast.LENGTH_LONG).show();return;}
@@ -1509,7 +1511,7 @@ public class MainActivity extends AppCompatActivity {
  private void initializeSessions(boolean coldStart){
   try{
    JSONArray all=readSessions();JSONObject current=null;ChatGenerationService.Run running=ChatGenerationService.active();
-   if(running!=null&&resumingGeneration(getIntent()))current=MessageEdits.findSession(all,running.sessionId);
+   if(running!=null&&(resumingGeneration(getIntent())||coldStart&&running.restoring))current=MessageEdits.findSession(all,running.sessionId);
    if(current==null&&coldStart){JSONObject inherited=SessionConfig.captureForNew(prefs,MessageEdits.findSession(all,prefs.getString("currentSessionId","")));for(int i=0;i<all.length();i++){JSONObject candidate=all.optJSONObject(i);if(reusableEmpty(candidate)){current=candidate;break;}}
     if(current==null){current=newSession();all.put(current);}current.put("config",inherited).put("updatedAt",System.currentTimeMillis()).put("time",new SimpleDateFormat("MM-dd HH:mm",Locale.getDefault()).format(new Date()));
    }
@@ -1568,7 +1570,36 @@ public class MainActivity extends AppCompatActivity {
   }
   return text.substring(0,text.offsetByCodePoints(0,Math.min(20,text.codePointCount(0,text.length()))));
  }
- @Override protected void onResume(){super.onResume();ChatGenerationService.Run previous=generation;ChatGenerationService.attach(generationListener);if(previous!=null&&previous.finished&&generation==previous)renderGeneration(previous);if(prefs!=null){refreshModelLabels();String id=prefs.getString("currentSessionId","");JSONArray all=readSessions();for(int i=0;i<all.length();i++){JSONObject s=all.optJSONObject(i);if(s!=null&&id.equals(s.optString("id"))){JSONObject first=firstUserMessage(s);if(first!=null)requestTopicTitle(first.optString("text",""),id);break;}}}resumeAttachmentWork();}
+ @Override protected void onResume(){super.onResume();ChatGenerationService.Run previous=generation;ChatGenerationService.attach(generationListener);if(previous!=null&&previous.finished&&generation==previous)renderGeneration(previous);syncVisibleSessionOnResume();if(prefs!=null){refreshModelLabels();String id=prefs.getString("currentSessionId","");JSONArray all=readSessions();for(int i=0;i<all.length();i++){JSONObject s=all.optJSONObject(i);if(s!=null&&id.equals(s.optString("id"))){JSONObject first=firstUserMessage(s);if(first!=null)requestTopicTitle(first.optString("text",""),id);break;}}}resumeAttachmentWork();}
+ private void syncVisibleSessionOnResume(){
+  if(prefs==null||visibleSession.isEmpty()||messageList==null)return;
+  if(!visibleSession.equals(prefs.getString("currentSessionId","")))return;
+  JSONObject session=MessageEdits.findSession(readSessions(),visibleSession);
+  if(session==null||ChatGenerationService.active(visibleSession)!=null)return;
+  JSONArray messages=session.optJSONArray("messages");
+  int size=messages==null?0:messages.length();
+  boolean branchChanged=!visibleBranch.equals(session.optString("activeBranchId"));
+  boolean staleLive=sending||generation!=null||generationBody!=null;
+  if(branchChanged||(visibleLatest&&size!=visibleEnd)||staleLive){
+   generation=null;
+   sending=false;
+   updateSendButton();
+   if(branchChanged||(visibleLatest&&size!=visibleEnd)){
+    int y=conversationScroll.getScrollY();
+    renderSessionMessages(session,Math.max(0,size-40));
+    if(follow!=null&&follow.following())scrollBottom();else restoreScroll(y);
+   }else{
+    clearLiveRow();
+    updateQueueRow(session);
+   }
+   refreshVisibleVersions(session);
+   refreshConversationTitle();
+   refreshHistory();
+   if(conversationFind!=null)conversationFind.refresh();
+  }else{
+   updateQueueRow(session);
+  }
+ }
  private void showConversationSettings(){
   SharedPreferences config=scoped();LinearLayout body=new LinearLayout(this);body.setOrientation(LinearLayout.VERTICAL);ThemePalette palette=ThemePalette.resolve(this);
   TextView hint=label("仅应用于本对话。新对话使用设置中的默认值。",13,muted,false);hint.setPadding(0,0,0,dp(12));body.addView(hint);

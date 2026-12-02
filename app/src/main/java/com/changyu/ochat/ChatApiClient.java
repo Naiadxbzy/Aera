@@ -9,17 +9,39 @@ import okhttp3.*;
 /** Small OpenAI-compatible client. Protocol is explicit and never inferred from model names. */
 public class ChatApiClient {
  private static final MediaType JSON=MediaType.get("application/json; charset=utf-8");
- private static final OkHttpClient HTTP=new OkHttpClient.Builder().connectTimeout(20,TimeUnit.SECONDS).readTimeout(120,TimeUnit.SECONDS).writeTimeout(120,TimeUnit.SECONDS).build();
+ private static final OkHttpClient HTTP=new OkHttpClient.Builder().connectTimeout(20,TimeUnit.SECONDS).readTimeout(120,TimeUnit.SECONDS).writeTimeout(120,TimeUnit.SECONDS).pingInterval(25,TimeUnit.SECONDS).build();
  private static final OkHttpClient BACKGROUND_HTTP=HTTP.newBuilder().readTimeout(10,TimeUnit.MINUTES).retryOnConnectionFailure(false).build();
- private boolean backgroundResilience;
+ static int pingIntervalMillis(){return BACKGROUND_HTTP.pingIntervalMillis();}
+ private boolean backgroundResilience,resumableResponses;
+ private volatile ResumableResponses activeResponses;
  ChatApiClient withBackgroundResilience(boolean enabled){backgroundResilience=enabled;return this;}
+ ChatApiClient withResumableResponses(boolean enabled){resumableResponses=enabled;return this;}
+ static boolean supportsResumableResponses(String base){
+  try{return ResumableResponses.isOpenAiEndpoint(HttpUrl.parse(endpoint(base,RESPONSES)));}
+  catch(IllegalArgumentException invalid){return false;}
+ }
+ static boolean validResumableResponseId(String id){return ResumableResponses.validId(id);}
+ void cancelResumableResponse(){
+  ResumableResponses responses=activeResponses;
+  if(responses!=null)responses.cancelRemote();
+ }
+ void resumeResponse(String base,String key,String responseId,StreamCallback callback){
+  if(!supportsResumableResponses(base)||!validResumableResponseId(responseId)){
+   callback.onError("无法恢复原回复：响应 ID 或 OpenAI Responses 地址无效。");
+   return;
+  }
+  ResumableResponses responses=new ResumableResponses(this,HttpUrl.get(endpoint(base,RESPONSES)),key,callback,responseId);
+  activeResponses=responses;
+  responses.resume();
+ }
  public static final String CHAT_COMPLETIONS="chat_completions", RESPONSES="responses", ANTHROPIC="anthropic", GEMINI="gemini";
  private JSONObject configuredModel=new JSONObject();
  ChatApiClient withModel(JSONObject value){configuredModel=value==null?new JSONObject():value;return this;}
  public static final class CancellationHandle {private final Set<Call> calls=new HashSet<>();private volatile boolean cancelled;public boolean isCancelled(){return cancelled;}synchronized void register(Call c){if(cancelled)c.cancel();else calls.add(c);}synchronized void remove(Call c){calls.remove(c);}public synchronized void cancel(){cancelled=true;for(Call c:calls)c.cancel();calls.clear();}}
  private final CancellationHandle cancellation; public ChatApiClient(){this(null);} public ChatApiClient(CancellationHandle c){cancellation=c;} boolean cancelled(){return cancellation!=null&&cancellation.isCancelled();}
- void enqueue(Request r,Callback cb){Call c=(backgroundResilience?BACKGROUND_HTTP:HTTP).newCall(r);if(cancellation!=null)cancellation.register(c);c.enqueue(new Callback(){public void onFailure(Call x,IOException e){try{if(!cancelled())cb.onFailure(x,e);}finally{if(cancellation!=null)cancellation.remove(x);}}public void onResponse(Call x,Response v)throws IOException{try{if(cancelled())v.close();else cb.onResponse(x,v);}finally{if(cancellation!=null)cancellation.remove(x);}}});}
- public interface CallbackResult<T>{void onSuccess(T v);void onError(String m);default void onSearchSources(SearchSources sources,String status){} default void onToolEvent(JSONObject event){} } public interface StreamCallback{void onDelta(String s);void onReasoning(String s);default void onReasoningSnapshot(String text){} void onStatus(String s);void onDone();void onError(String m);default void onFinished(GenerationResult result){onDone();} default void onSnapshot(String text){} default void onSearchSources(SearchSources sources,String status){} default void onToolEvent(JSONObject event){} }
+ void enqueue(Request r,Callback cb){enqueue(backgroundResilience?BACKGROUND_HTTP:HTTP,r,cb);}
+ void enqueue(OkHttpClient http,Request r,Callback cb){Call c=http.newCall(r);if(cancellation!=null)cancellation.register(c);c.enqueue(new Callback(){public void onFailure(Call x,IOException e){try{if(!cancelled())cb.onFailure(x,e);}finally{if(cancellation!=null)cancellation.remove(x);}}public void onResponse(Call x,Response v)throws IOException{try{if(cancelled())v.close();else cb.onResponse(x,v);}finally{if(cancellation!=null)cancellation.remove(x);}}});}
+ public interface CallbackResult<T>{void onSuccess(T v);void onError(String m);default void onSearchSources(SearchSources sources,String status){} default void onToolEvent(JSONObject event){} } public interface StreamCallback{void onDelta(String s);void onReasoning(String s);default void onReasoningSnapshot(String text){} default void onResumableResponse(String id){} void onStatus(String s);void onDone();void onError(String m);default void onFinished(GenerationResult result){onDone();} default void onSnapshot(String text){} default void onSearchSources(SearchSources sources,String status){} default void onToolEvent(JSONObject event){} }
  public void chat(String b,String k,String m,JSONArray h,double t,int max,double top,CallbackResult<String> cb){chat(b,k,m,h,t,max,top,"",CHAT_COMPLETIONS,cb);} public void chat(String b,String k,String m,JSONArray h,double t,int max,double top,String e,CallbackResult<String> cb){chat(b,k,m,h,t,max,top,e,CHAT_COMPLETIONS,cb);}
  public void chat(String b,String k,String m,JSONArray h,double t,int max,double top,String e,String protocol,CallbackResult<String> cb){chat(b,k,m,h,t,max,top,e,protocol,SearchOptions.OFF,cb);}
  public void chat(String b,String k,String m,JSONArray h,double t,int max,double top,String e,String protocol,SearchOptions search,CallbackResult<String> cb){try{DeepSeekInputPolicy.validate(b,m,protocol,h);JSONObject body=requestBody(m,h,t,max,top,e,protocol,search);if(!GEMINI.equals(protocol))body.put("stream",false);if(ANTHROPIC.equals(protocol)){new AnthropicToolRequest(this,b,k,body,search).chat(cb);return;}request("POST",NativeProtocols.nativeProtocol(protocol)?NativeProtocols.endpoint(b,protocol,m,false):endpoint(b,protocol),k,protocol,body,new CallbackResult<JSONObject>(){public void onSuccess(JSONObject x){try{NativeToolState tools=new NativeToolState();tools.complete(protocol,x,NativeToolState.callback(cb));String text;try{text=NativeProtocols.nativeProtocol(protocol)?NativeProtocols.text(x,protocol):ChatResponseParser.parse(x,false);}catch(Exception empty){if(tools.fallback().isEmpty())throw empty;text=tools.fallback();}if(search.grounded()){if(RESPONSES.equals(protocol)){ResponseStream state=new ResponseStream();state.inspectSearch(x);cb.onSearchSources(SearchSources.fromResponse(x),state.searchCalled?state.searchStatus:"本次未调用内置搜索");}else cb.onSearchSources(tools.sources,tools.searchStatus.isEmpty()?(tools.sources.items.length()>0?"已收到模型引用来源":"本次未调用搜索或网页读取"):tools.searchStatus);}cb.onSuccess(text);}catch(Exception z){cb.onError(ApiFailure.safe("无法解析模型回复："+ApiFailure.local(z),k));}}public void onError(String x){cb.onError(x);}});}catch(Exception x){cb.onError(ApiFailure.safe("请求构建失败："+ApiFailure.local(x)+"\n模型："+m+" · 协议："+protocol,k));}}
@@ -36,7 +58,11 @@ public class ChatApiClient {
     return;
    }
    String url=NativeProtocols.nativeProtocol(protocol)?NativeProtocols.endpoint(base,protocol,model,true):endpoint(base,protocol);
-   streamRequest(url,key,protocol,body,callback);
+   if(resumableResponses&&RESPONSES.equals(protocol)&&ResumableResponses.isOpenAiEndpoint(HttpUrl.parse(url))){
+    ResumableResponses responses=new ResumableResponses(this,HttpUrl.get(url),key,callback,"");
+    activeResponses=responses;
+    responses.create(body);
+   }else streamRequest(url,key,protocol,body,callback);
   }catch(Exception error){
    callback.onError(ApiFailure.safe("请求构建失败："+ApiFailure.local(error)+"\n模型："+model+" · 协议："+protocol,key));
   }
@@ -107,26 +133,37 @@ public class ChatApiClient {
  }
 
  JSONObject parseSse(InputStream input,String protocol,StreamCallback cb)throws Exception{
+  return parseSse(input,protocol,cb,null);
+ }
+
+ JSONObject parseSse(InputStream input,String protocol,StreamCallback cb,ResumableResponses recovery)throws Exception{
   SseReader reader=new SseReader(input);
   String reason="";
-  ResponseStream state=new ResponseStream();
-  NativeToolState nativeTools=new NativeToolState();
+  ResponseStream state=recovery==null?new ResponseStream():recovery.stream;
+  NativeToolState nativeTools=recovery==null?new NativeToolState():recovery.tools;
   TextLimit answer=new TextLimit(cb::onDelta),thinking=new TextLimit(cb::onReasoning);
   ReasoningText.Tags tagged=new ReasoningText.Tags(answer::append,thinking::append);
-  JSONObject usage=new JSONObject();
+  JSONObject usage=recovery==null?new JSONObject():recovery.usage;
   boolean terminal=false;
   String searchStatus="";
   int sourceRevision=-1;
   while(!cancelled()){
-   SseReader.Event frame=reader.next();
+   SseReader.Event frame;
+   try{frame=reader.next();}
+   catch(IOException failure){
+    if(recovery==null)throw failure;
+    throw new ResumableResponses.ConnectionLost(failure);
+   }
    if(frame==null)break;
    if(frame.data==null){
+    if(recovery!=null)break;
     terminal=true;
     if(reason.isEmpty())reason="stop";
     break;
    }
    JSONObject value=frame.data;
    String type=value.optString("type",frame.type);
+   if("keepalive".equals(type)||recovery!=null&&!recovery.acceptEvent(type,value))continue;
    if(ApiFailure.isProviderError(value,type))throw new IOException(ApiFailure.provider(value));
    nativeTools.observe(protocol,type,value,cb);
    if(RESPONSES.equals(protocol)){
@@ -143,7 +180,7 @@ public class ChatApiClient {
     else if(!state.answerDelta.isEmpty())cb.onDelta(state.answerDelta);
     if(state.thoughtReplaced)cb.onReasoningSnapshot(state.reasoning());
     else if(!state.thoughtDelta.isEmpty())cb.onReasoning(state.thoughtDelta);
-    terminal=type.equals("response.completed")||type.equals("response.incomplete");
+    terminal=type.equals("response.completed")||type.equals("response.incomplete")||type.equals("response.cancelled");
     String status=state.searchCalled?state.searchStatus:terminal?"本次未调用内置搜索":"";
     if(sourceRevision!=state.sources.revision()||!status.equals(searchStatus)){
      sourceRevision=state.sources.revision();searchStatus=status;
@@ -153,7 +190,7 @@ public class ChatApiClient {
     if(response!=null)GenerationResult.merge(usage,GenerationResult.usage(response.optJSONObject("usage")));
     if(terminal){
      JSONObject detail=response==null?null:response.optJSONObject("incomplete_details");
-     reason=type.equals("response.completed")?"stop":detail==null?"max_output_tokens":detail.optString("reason","max_output_tokens");
+     reason=type.equals("response.completed")?"stop":type.equals("response.cancelled")?"interrupted":detail==null?"max_output_tokens":detail.optString("reason","max_output_tokens");
      break;
     }
    }else if(ANTHROPIC.equals(protocol)){
@@ -208,6 +245,7 @@ public class ChatApiClient {
    }
   }
   if(cancelled())return null;
+  if(recovery!=null&&!terminal)throw new ResumableResponses.ConnectionLost();
   if(ANTHROPIC.equals(protocol)&&terminal&&"pause_turn".equals(reason))return nativeTools.paused(usage);
   if(CHAT_COMPLETIONS.equals(protocol))tagged.finish();
   boolean hasText=answer.received||state.hasText(),hasThought=thinking.received||state.hasReasoning();
@@ -238,8 +276,10 @@ public class ChatApiClient {
     String type=part.optString("type");
     if("text".equals(type)||"input_text".equals(type)||"output_text".equals(type))content.put(new JSONObject().put("type","text").put("text",part.optString("text")));
     else if("image_url".equals(type)||"input_image".equals(type)){
-     JSONObject image="image_url".equals(type)?part.optJSONObject("image_url"):new JSONObject().put("url",part.optString("image_url"));
-     if(image==null||image.optString("url").isEmpty())throw new IllegalArgumentException("图片附件缺少地址");
+     JSONObject image="image_url".equals(type)?part.optJSONObject("image_url"):new JSONObject().put("url",part.opt("image_url"));
+     Object url=image==null?null:image.opt("url");
+     if(url==null||url==JSONObject.NULL||(url instanceof String&&((String)url).isEmpty()))throw new IllegalArgumentException("图片附件缺少地址");
+     if("input_image".equals(type)&&part.has("detail"))image.put("detail",part.get("detail"));
      content.put(new JSONObject().put("type","image_url").put("image_url",image));
     }else if("file".equals(type)||"input_file".equals(type)){
      JSONObject file=NativeProtocols.fileData(part);
@@ -262,7 +302,7 @@ public class ChatApiClient {
      String type=part.optString("type");
      if("image_url".equals(type)||"input_image".equals(type)){
       JSONObject image=part.optJSONObject("image_url");Object url="image_url".equals(type)?image==null?null:image.opt("url"):part.opt("image_url");
-      if(url==null||url instanceof String&&((String)url).isEmpty())throw new IllegalArgumentException("图片附件缺少地址");
+      if(url==null||url==JSONObject.NULL||(url instanceof String&&((String)url).isEmpty()))throw new IllegalArgumentException("图片附件缺少地址");
       JSONObject converted=new JSONObject().put("type","input_image").put("image_url",url);
       String detail=image==null?part.optString("detail"):image.optString("detail");if(!detail.isEmpty())converted.put("detail",detail);content.put(converted);
      }else if("input_file".equals(type)||"file".equals(type)){

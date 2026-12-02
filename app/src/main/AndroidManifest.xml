@@ -32,7 +32,8 @@
         <activity android:name=".BackgroundSettingsActivity" android:exported="false" />
         <activity android:name=".MediaStudioActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
         <service android:name=".MediaGenerationService" android:exported="false" android:foregroundServiceType="dataSync" />
-        <service android:name=".ChatGenerationService" android:exported="false" android:foregroundServiceType="dataSync" />
+        <service android:name=".ChatGenerationService" android:exported="false"
+            android:foregroundServiceType="dataSync" android:stopWithTask="false" />
         <activity android:name=".ProviderListActivity" android:exported="false" />
         <activity android:name=".SettingsOptionActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
         <activity android:name=".SettingsHomeActivity" android:exported="false" />

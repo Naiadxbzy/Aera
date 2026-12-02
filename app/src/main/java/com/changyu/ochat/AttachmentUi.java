@@ -82,11 +82,22 @@ final class AttachmentUi implements AutoCloseable {
   WeakReference<Photo> target=new WeakReference<>(photo);Uri uri=Uri.parse(file.optString("uri"));
   photo.work=thumbnails.submit(()->{
    try{
-    Bitmap bitmap=AttachmentBatch.decode(owner.getContentResolver(),uri,size);
+    Bitmap bitmap=decodeImage(file,uri,size);
     if(closed||Thread.currentThread().isInterrupted())return;cache.put(key,bitmap);
     main.post(()->{Photo view=target.get();if(!closed&&view!=null&&key.equals(view.key))view.picture(bitmap);});
    }catch(Exception error){main.post(()->{Photo view=target.get();if(!closed&&view!=null&&key.equals(view.key))view.failed();});}
   });
+ }
+ private Bitmap decodeImage(JSONObject file,Uri uri,int max)throws IOException{
+  try{return AttachmentBatch.decode(owner.getContentResolver(),uri,max);}
+  catch(Exception unavailable){
+   if(file!=null&&file.optString("payloadSnapshotFile").endsWith(".img")){
+    String payload=AttachmentSnapshots.read(owner,file);
+    if(AttachmentSnapshots.isImagePayload(payload))return AttachmentBatch.decode(AttachmentSnapshots.imageData(owner,file,payload).file,max);
+   }
+   if(unavailable instanceof IOException)throw (IOException)unavailable;
+   throw new IOException("图片不可用",unavailable);
+  }
  }
  PanelDialog preview(JSONObject file){
   if(file==null){toast("附件不可用");return null;}
@@ -99,7 +110,7 @@ final class AttachmentUi implements AutoCloseable {
     main.post(()->{if(alive()&&version==previewVersion)MarkdownRenderer.showPreview(owner,text,lower.endsWith(".svg")||mime.contains("svg")?"svg":"html");});
    }catch(Exception e){main.post(()->toast("无法读取附件，请重新选择"));}});return null;
   }
-  if(isImage(file))return previewImage(uri);
+  if(isImage(file))return previewImage(file,uri);
   if(AttachmentBatch.isPdf(mime,name))return previewPdf(file,uri);
   boolean office=lower.matches(".*\\.(docx|pptx|xlsx|rtf)$");
   if(office||mime.startsWith("text/")||lower.matches(".*\\.(txt|md|csv|log|json|xml|java|kt|py|js|ts|css|yaml|yml)$")||mime.contains("json")||mime.contains("xml"))return previewText(file,uri,office);
@@ -110,11 +121,11 @@ final class AttachmentUi implements AutoCloseable {
   ProgressBar spinner=new ProgressBar(owner);spinner.setIndeterminateTintList(ColorStateList.valueOf(palette.primary));
   spinner.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);spinner.setMinimumHeight(dp(size));spinner.setMinimumWidth(dp(size));return spinner;
  }
- private PanelDialog previewImage(Uri uri){
+ private PanelDialog previewImage(JSONObject file,Uri uri){
   FrameLayout stage=stage();AttachmentImageView picture=new AttachmentImageView(owner);stage.addView(picture,new FrameLayout.LayoutParams(-1,-1));
   ProgressBar busy=spinner(28);stage.addView(busy,new FrameLayout.LayoutParams(dp(28),dp(28),Gravity.CENTER));
   PanelDialog dialog=new PanelDialog(owner,"图片",null,stage);Future<?>[] work={null};show(dialog,()->{if(work[0]!=null)work[0].cancel(true);picture.setImageDrawable(null);});
-  work[0]=previews.submit(()->{try{Bitmap bitmap=AttachmentBatch.decode(owner.getContentResolver(),uri,1600);
+  work[0]=previews.submit(()->{try{Bitmap bitmap=decodeImage(file,uri,1600);
    main.post(()->{if(alive()&&dialog.isShowing()){picture.setPicture(bitmap);busy.setVisibility(View.GONE);}});
   }catch(Exception e){main.post(()->{if(alive()&&dialog.isShowing()){busy.setVisibility(View.GONE);error(stage,"图片不可用，请重新选择");}});}});return dialog;
  }

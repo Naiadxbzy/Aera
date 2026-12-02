@@ -4,6 +4,7 @@ import android.app.*;
 import android.content.*;
 import android.content.pm.ServiceInfo;
 import android.net.Uri;
+import android.net.wifi.WifiManager;
 import android.os.*;
 import androidx.core.app.NotificationCompat;
 
@@ -22,7 +23,7 @@ public final class ChatGenerationService extends Service {
  private static WeakReference<Listener> listener=new WeakReference<>(null);
  interface Listener {void changed(Run run);}
  static final class Run {
-  final String id=UUID.randomUUID().toString(),sessionId,modelId,effort;
+  final String id,sessionId,modelId,effort;
   final long timestamp;final StringBuffer partial=new StringBuffer(),reasoningText=new StringBuffer();
   final ChatApiClient.CancellationHandle cancel=new ChatApiClient.CancellationHandle();
   ChatApiClient client=new ChatApiClient(cancel),ocrClient;
@@ -31,22 +32,27 @@ public final class ChatGenerationService extends Service {
   final PdfPageFallback.Session pdfPages=new PdfPageFallback.Session();boolean pdfFallbackTried;String pdfOriginalError="";
   SearchOptions search=SearchOptions.OFF;SearchSources sources=new SearchSources();
   volatile boolean finished;private volatile String sourceUpdate="";boolean error,stopped,started;StreamingMarkdown stream,reasoningStream;
-  boolean enhanced,networkDisrupted;String phaseStatus="正在准备上下文和附件…",networkNote="";Runnable pendingNetworkAction;long waitingSince,startedElapsed;
+  boolean enhanced,networkDisrupted,resumable,restoring;
+  String providerId="",responseId="";
+  long responseAcceptedAt;
+  String phaseStatus="正在准备上下文和附件…",networkNote="";Runnable pendingNetworkAction;long waitingSince,startedElapsed;
   JSONObject configuredModel=new JSONObject(),usage=new JSONObject();String completionState="complete",finishReason="",searchNote="",searchStatus="";final JSONArray toolEvents=new JSONArray(),generatedImages=new JSONArray();final StringBuffer imagePlanRaw=new StringBuffer();ImageToolConfig imageTool;int contextTokens,omittedMessages;long startedAt;
   Future<?> work;
   StreamingMarkdown.Updates renderUpdates;
-  String lastCheckpointAnswer,lastCheckpointThought,lastCheckpointStatus;
+  String lastCheckpointAnswer,lastCheckpointThought,lastCheckpointStatus,lastCheckpointResponse;
   int lastCheckpointTools=-1,lastCheckpointImages=-1;
   volatile boolean stopRequested;
   SearchSources lastCheckpointSources;
   String answer(){return stream==null?partial.toString():stream.snapshot();}
   String thought(){return reasoningStream==null?reasoningText.toString():reasoningStream.snapshot();}
-  Run(String sessionId,String modelId,String effort,long timestamp){this.sessionId=sessionId;this.modelId=modelId;this.effort=effort;this.timestamp=timestamp;}
+  Run(String sessionId,String modelId,String effort,long timestamp){this(UUID.randomUUID().toString(),sessionId,modelId,effort,timestamp);}
+  Run(String id,String sessionId,String modelId,String effort,long timestamp){this.id=id;this.sessionId=sessionId;this.modelId=modelId;this.effort=effort;this.timestamp=timestamp;}
  }
  private final Handler main=new Handler(Looper.getMainLooper());
  private final ExecutorService worker=Executors.newFixedThreadPool(2);
  private final Set<Run> ownedRuns=new HashSet<>();
  private PowerManager.WakeLock wake;
+ private WifiManager.WifiLock wifiLock;
  private long wakeRenewAt;
  private GenerationNetworkMonitor network;
  private boolean foreground;
@@ -64,9 +70,12 @@ public final class ChatGenerationService extends Service {
  static int activeCount(){return runs.size();}
  static void attach(Listener target){listener=new WeakReference<>(target);for(Run run:new ArrayList<>(runs.values()))target.changed(run);}
  static void detach(Listener target){if(listener.get()==target)listener.clear();}
- static void launch(Context context,Run run){
+ private static void register(Run run){
   if(runs.putIfAbsent(run.sessionId,run)!=null)throw new IllegalStateException("本对话已有回复正在生成");
   current=run;
+ }
+ static void launch(Context context,Run run){
+  register(run);
   try{
    if(context instanceof ChatGenerationService&&((ChatGenerationService)context).foreground){
     ChatGenerationService service=(ChatGenerationService)context;
@@ -138,6 +147,7 @@ public final class ChatGenerationService extends Service {
    String runModel=directImage?imageTool.model:model;
    Run run=new Run(sessionId,runModel,directImage?"default":scoped.getString("reasoningEffort","default"),System.currentTimeMillis());
    run.imageTool=imageTool;
+   run.providerId=provider.optString("id");
    run.base=provider.optString("api");run.key=provider.optString("apiKey");run.protocol=directImage?imageTool.protocol:provider.optString("protocol",ChatApiClient.CHAT_COMPLETIONS);
    run.configuredModel=directImage?new JSONObject().put("id",imageTool.model).put("displayName",imageTool.model):configuredModel;
    run.temperature=scoped.getString("conversationTemperature","0.7");run.topP=scoped.getString("conversationTopP","0.9");run.outputTokens=scoped.getString("outputTokens",configuredModel.optString("outputTokens",ContextBudget.DEFAULT_OUTPUT_TEXT));
@@ -167,11 +177,13 @@ public final class ChatGenerationService extends Service {
     break;
    }
    if(runs.isEmpty())stopSelf(startId);
-   return START_NOT_STICKY;
+   return restartMode();
   }
+  if(intent==null&&runs.isEmpty())recoverInterrupted(this,true);
   if(runs.isEmpty()){stopSelf(startId);return START_NOT_STICKY;}
   try{
    Run representative=active();
+   if(representative==null)representative=runs.values().iterator().next();
    if(Build.VERSION.SDK_INT>=29)startForeground(NOTICE,notification(representative),ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
    else startForeground(NOTICE,notification(representative));
    foreground=true;
@@ -181,19 +193,32 @@ public final class ChatGenerationService extends Service {
    return START_NOT_STICKY;
   }
   for(Run run:new ArrayList<>(runs.values()))begin(run);
-  return START_NOT_STICKY;
+  return restartMode();
+ }
+
+ private int restartMode(){
+  // Queued replies can begin inside an existing foreground service.
+  boolean mayRecover=!runs.isEmpty()&&BackgroundProtection.resumableResponses(this);
+  return mayRecover?START_STICKY:START_NOT_STICKY;
  }
 
  private void begin(Run run){
   if(!valid(run)||run.started)return;
   run.started=true;run.startedAt=System.currentTimeMillis();run.startedElapsed=SystemClock.elapsedRealtime();
   ownedRuns.add(run);
-  run.enhanced=BackgroundProtection.enabled(this);
-  run.client.withModel(run.configuredModel).withBackgroundResilience(run.enhanced);
+  run.resumable=run.restoring||(run.imageTool==null&&ChatApiClient.RESPONSES.equals(run.protocol)
+   &&BackgroundProtection.resumableResponses(this)&&ChatApiClient.supportsResumableResponses(run.base));
+  run.enhanced=run.resumable||BackgroundProtection.enabled(this);
+  run.client.withModel(run.configuredModel).withBackgroundResilience(run.enhanced).withResumableResponses(run.resumable);
   run.renderUpdates=new StreamingMarkdown.Updates(()->{if(valid(run))publish(run);});
   run.stream=new StreamingMarkdown(run.partial,()->renderLater(run));
   run.reasoningStream=new StreamingMarkdown(run.reasoningText,()->renderLater(run));
-  if(run.imageTool!=null&&!run.imageTool.isAiMode()){
+  if(run.restoring){
+   run.status=run.phaseStatus="正在恢复上次回复…";
+   persist(run,false,false);
+   publish(run);
+   resumeResponse(run);
+  }else if(run.imageTool!=null&&!run.imageTool.isAiMode()){
    run.status=run.phaseStatus="正在调用生成图片工具…";
    persist(run,false,false);
    publish(run);
@@ -219,9 +244,29 @@ public final class ChatGenerationService extends Service {
  }
  private void renewWake(){
   if(runs.isEmpty())return;
-  if(wake==null){PowerManager power=getSystemService(PowerManager.class);if(power==null)return;wake=power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,getPackageName()+":generation");wake.setReferenceCounted(false);}
-  long now=SystemClock.elapsedRealtime();
-  if(!wake.isHeld()||now>=wakeRenewAt){wake.acquire(10*60*1000L);wakeRenewAt=now+9*60*1000L;}
+  try{
+   if(wake==null){PowerManager power=getSystemService(PowerManager.class);if(power!=null){wake=power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,getPackageName()+":generation");wake.setReferenceCounted(false);}}
+   long now=SystemClock.elapsedRealtime();
+   if(wake!=null&&(!wake.isHeld()||now>=wakeRenewAt)){wake.acquire(10*60*1000L);wakeRenewAt=now+9*60*1000L;}
+  }catch(RuntimeException ignored){}
+  try{
+   if(wifiLock==null){
+    WifiManager wifi=getApplicationContext().getSystemService(WifiManager.class);
+    if(wifi!=null){
+     int mode=Build.VERSION.SDK_INT>=29?WifiManager.WIFI_MODE_FULL_LOW_LATENCY:legacyWifiLockMode();
+     wifiLock=wifi.createWifiLock(mode,getPackageName()+":generation");
+     wifiLock.setReferenceCounted(false);
+    }
+   }
+   if(wifiLock!=null&&!wifiLock.isHeld())wifiLock.acquire();
+  }catch(RuntimeException ignored){}
+ }
+ @SuppressWarnings("deprecation") private static int legacyWifiLockMode(){return WifiManager.WIFI_MODE_FULL_HIGH_PERF;}
+ private void releaseLocks(){
+  try{if(wake!=null&&wake.isHeld())wake.release();}catch(RuntimeException ignored){}
+  wake=null;
+  try{if(wifiLock!=null&&wifiLock.isHeld())wifiLock.release();}catch(RuntimeException ignored){}
+  wifiLock=null;
  }
  private boolean networkReady(Run run,Runnable action){
   if(!valid(run))return false;
@@ -251,6 +296,7 @@ public final class ChatGenerationService extends Service {
   return new NotificationCompat.Builder(this,CHANNEL).setSmallIcon(R.drawable.ic_chat_notification)
    .setContentTitle(runs.size()>1?runs.size()+" 个对话正在生成":"正在生成回复").setContentText(run.configuredModel.optString("displayName",run.modelId)+" · "+run.status).setContentIntent(content)
    .setOngoing(true).setOnlyAlertOnce(true).setPriority(NotificationCompat.PRIORITY_LOW)
+   .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
    .setCategory(NotificationCompat.CATEGORY_PROGRESS).setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
    .addAction(0,"停止生成",stop).build();
  }
@@ -286,12 +332,12 @@ public final class ChatGenerationService extends Service {
   });
  }
  private void sources(Run run,SearchSources sources,String status){
-  if(!run.search.grounded()||!valid(run))return;
+  if((!run.search.grounded()&&!run.restoring)||!valid(run))return;
   String signature=sources.items.toString()+"\u0000"+status;
   if(signature.equals(run.sourceUpdate))return;run.sourceUpdate=signature;
   SearchSources copy=SearchSources.parse(sources.items);
   main.post(()->{if(valid(run)){
-   if(run.search.tavily){JSONArray combined=new JSONArray();for(int i=0;i<run.sources.items.length();i++)combined.put(run.sources.items.opt(i));for(int i=0;i<copy.items.length();i++)combined.put(copy.items.opt(i));run.sources=SearchSources.parse(combined);}else run.sources=copy;
+   if(run.search.tavily||run.restoring){JSONArray combined=new JSONArray();for(int i=0;i<run.sources.items.length();i++)combined.put(run.sources.items.opt(i));for(int i=0;i<copy.items.length();i++)combined.put(copy.items.opt(i));run.sources=SearchSources.parse(combined);}else run.sources=copy;
    if(!status.isEmpty())run.searchStatus=status;
    publish(run);
   }});
@@ -305,21 +351,57 @@ public final class ChatGenerationService extends Service {
    ContextBudget.Result budget=ContextBudget.trim(messages,ModelCapabilities.positive(run.configuredModel,"contextLength",ContextBudget.DEFAULT_CONTEXT),max);run.history=budget.messages;run.contextTokens=budget.estimatedTokens;run.omittedMessages+=budget.omitted;max=budget.outputTokens;
    if(new ModelCapabilities(run.modelId,run.protocol,run.configuredModel).needsBudget()&&!"default".equals(run.effort)&&!"none".equals(run.effort)&&max<=1024)throw new IllegalArgumentException("剩余上下文只能分配 "+max+" 个输出 token，此 Claude 模型开启思考至少需要 1025；请减少输入、增加模型上下文容量，或选择自动 / none");
    status(run,imageAiMode?"AI 正在分析请求并编写提示词…":"正在接收回复");
-   run.client.streamChat(run.base,run.key,run.modelId,run.history,temperature,max,top,run.effort,run.protocol,run.search,new ChatApiClient.StreamCallback(){
-    public void onDelta(String text){if(!valid(run))return;if(imageAiMode)synchronized(run.imagePlanRaw){run.imagePlanRaw.append(text);}else run.stream.append(text);}
-    public void onSnapshot(String text){if(!valid(run))return;if(imageAiMode)synchronized(run.imagePlanRaw){run.imagePlanRaw.setLength(0);run.imagePlanRaw.append(text);}else run.stream.replace(text);}
-    public void onReasoning(String text){if(valid(run))run.reasoningStream.append(text);}
-    public void onReasoningSnapshot(String text){if(valid(run))run.reasoningStream.replace(text);}
+   run.client.streamChat(run.base,run.key,run.modelId,run.history,temperature,max,top,run.effort,run.protocol,run.search,streamCallback(run,imageAiMode));
+  }catch(Exception error){finish(run,ApiFailure.safe("请求准备失败："+ApiFailure.local(error)+"\n模型："+run.modelId+" · 协议："+run.protocol+" · 输出上限："+run.outputTokens,run.key),true,false);}
+ }
+
+ private void resumeResponse(Run run){
+  if(!networkReady(run,()->resumeResponse(run)))return;
+  status(run,"正在续接上次回复…");
+  run.client.resumeResponse(run.base,run.key,run.responseId,streamCallback(run,false));
+ }
+
+ private ChatApiClient.StreamCallback streamCallback(Run run,boolean imageAiMode){
+  ReplayText answerReplay=new ReplayText(run.stream,run.restoring);
+  ReplayText thoughtReplay=new ReplayText(run.reasoningStream,run.restoring);
+  Set<String> restoredTools=new HashSet<>();
+  if(run.restoring)for(int i=0;i<run.toolEvents.length();i++){
+   JSONObject event=run.toolEvents.optJSONObject(i);
+   if(event!=null)restoredTools.add(event.toString());
+  }
+  return new ChatApiClient.StreamCallback(){
+    public void onDelta(String text){
+     if(!valid(run))return;
+     if(imageAiMode)synchronized(run.imagePlanRaw){run.imagePlanRaw.append(text);}
+     else answerReplay.update(text,false);
+    }
+    public void onSnapshot(String text){
+     if(!valid(run))return;
+     if(imageAiMode)synchronized(run.imagePlanRaw){run.imagePlanRaw.setLength(0);run.imagePlanRaw.append(text);}
+     else answerReplay.update(text,true);
+    }
+    public void onReasoning(String text){if(valid(run))thoughtReplay.update(text,false);}
+    public void onReasoningSnapshot(String text){if(valid(run))thoughtReplay.update(text,true);}
     public void onStatus(String text){main.post(()->status(run,text));}
+    public void onResumableResponse(String id){main.post(()->{
+     if(!valid(run)||!run.resumable||!run.responseId.isEmpty())return;
+     run.responseId=id;
+     run.responseAcceptedAt=System.currentTimeMillis();
+     persist(run,false,false);
+    });}
     public void onSearchSources(SearchSources value,String status){sources(run,value,status);}
-    public void onToolEvent(JSONObject event){main.post(()->{if(valid(run))run.toolEvents.put(event);});}
+    public void onToolEvent(JSONObject event){main.post(()->{
+     if(valid(run)&&(!run.restoring||restoredTools.add(event.toString())))run.toolEvents.put(event);
+    });}
     public void onDone(){main.post(()->{
      if(!valid(run))return;
+     answerReplay.complete();thoughtReplay.complete();
      if(imageAiMode){proceedToImageGeneration(run,new GenerationResult("complete","",run.usage));return;}
      finish(run,"",run.partial.length()==0&&run.reasoningText.length()==0,false);
     });}
     public void onFinished(GenerationResult result){main.post(()->{
      if(!valid(run))return;
+     if(!"interrupted".equals(result.state)){answerReplay.complete();thoughtReplay.complete();}
      run.completionState=result.state;
      run.finishReason="interrupted".equals(result.state)?networkFailure(run,result.reason):result.reason;
      run.usage=result.usage;
@@ -342,13 +424,41 @@ public final class ChatGenerationService extends Service {
     });}
     public void onError(String message){main.post(()->{
      if(!valid(run))return;
-     if(!run.pdfFallbackTried&&run.partial.length()==0&&run.reasoningText.length()==0&&run.imagePlanRaw.length()==0&&PdfPageFallback.shouldRetry(message,run.history)){retryPdfAsImages(run,message);return;}
+     if(!run.restoring&&run.responseId.isEmpty()&&!run.pdfFallbackTried&&run.partial.length()==0&&run.reasoningText.length()==0&&run.imagePlanRaw.length()==0&&PdfPageFallback.shouldRetry(message,run.history)){retryPdfAsImages(run,message);return;}
      String detail=networkFailure(run,run.pdfFallbackTried?run.pdfOriginalError+"\n逐页图像兼容发送仍失败：\n"+message:message);
      run.completionState="interrupted";run.finishReason=detail;
      if(!imageAiMode&&(run.partial.length()>0||run.reasoningText.length()>0))finish(run,"",false,true);else finish(run,detail,true,false);
     });}
-   });
-  }catch(Exception error){finish(run,ApiFailure.safe("请求准备失败："+ApiFailure.local(error)+"\n模型："+run.modelId+" · 协议："+run.protocol+" · 输出上限："+run.outputTokens,run.key),true,false);}
+  };
+ }
+
+ /** Keep the saved prefix visible while a restarted process replays existing events. */
+ static final class ReplayText {
+  private final StreamingMarkdown output;
+  private final int savedLength;
+  private StringBuilder replay;
+
+  ReplayText(StreamingMarkdown output,boolean restoring){
+   this.output=output;
+   savedLength=restoring?output.snapshot().length():0;
+   if(savedLength>0)replay=new StringBuilder();
+  }
+
+  synchronized void update(String value,boolean snapshot){
+   if(replay==null){
+    if(snapshot)output.replace(value);else output.append(value);
+    return;
+   }
+   if(snapshot)replay.setLength(0);
+   replay.append(value);
+   if(replay.length()>=savedLength)complete();
+  }
+
+  synchronized void complete(){
+   if(replay==null||replay.length()==0)return;
+   output.replace(replay.toString());
+   replay=null;
+  }
  }
 
  private void proceedToImageGeneration(Run run,GenerationResult result){
@@ -464,6 +574,7 @@ public final class ChatGenerationService extends Service {
   if(run.renderUpdates!=null)run.renderUpdates.close();
   String received=run.stream==null?run.partial.toString():run.stream.seal();
   if(run.reasoningStream!=null)run.reasoningStream.seal();
+  if(clearQueue&&run.resumable)run.client.cancelResumableResponse();
   run.cancel.cancel();
   if(run.work!=null)run.work.cancel(true);
   run.pdfPages.close();
@@ -491,8 +602,7 @@ public final class ChatGenerationService extends Service {
   }
   if(runs.isEmpty()){
    main.removeCallbacks(checkpoint);
-   if(wake!=null&&wake.isHeld())wake.release();
-   wake=null;
+   releaseLocks();
    foreground=false;
    stopForeground(STOP_FOREGROUND_REMOVE);
    stopSelf();
@@ -507,6 +617,7 @@ public final class ChatGenerationService extends Service {
   String answer=run.answer(),thought=run.thought(),search=run.searchStatus.isEmpty()?run.searchNote:run.searchStatus;
   if(!complete&&answer==run.lastCheckpointAnswer&&thought==run.lastCheckpointThought
     &&search.equals(run.lastCheckpointStatus)&&run.sources==run.lastCheckpointSources
+    &&run.responseId.equals(run.lastCheckpointResponse)
     &&run.toolEvents.length()==run.lastCheckpointTools&&run.generatedImages.length()==run.lastCheckpointImages)return;
   SessionRepository repository=SessionRepository.get(getSharedPreferences("chat",MODE_PRIVATE));
   try{
@@ -528,10 +639,15 @@ public final class ChatGenerationService extends Service {
     ConversationBranches.sync(session);
     repository.complete(session);
    }else{
-    repository.checkpoint(run.sessionId,new JSONObject().put("branchId",run.branchId).put("message",message));
+    JSONObject draft=new JSONObject().put("branchId",run.branchId).put("message",message);
+    if(!run.responseId.isEmpty()&&!run.providerId.isEmpty()){
+     draft.put("responseId",run.responseId).put("providerId",run.providerId).put("responseAcceptedAt",run.responseAcceptedAt);
+    }
+    repository.checkpoint(run.sessionId,draft);
     run.lastCheckpointAnswer=answer;
     run.lastCheckpointThought=thought;
     run.lastCheckpointStatus=search;
+    run.lastCheckpointResponse=run.responseId;
     run.lastCheckpointSources=run.sources;
     run.lastCheckpointTools=run.toolEvents.length();
     run.lastCheckpointImages=run.generatedImages.length();
@@ -539,9 +655,14 @@ public final class ChatGenerationService extends Service {
   }catch(JSONException failure){android.util.Log.e("ChatGeneration","Unable to persist reply",failure);}
  }
 
- static void recoverInterrupted(Context context){
+ static void recoverInterrupted(Context context){recoverInterrupted(context,false);}
+
+ private static void recoverInterrupted(Context context,boolean serviceRestart){
   if(!runs.isEmpty())return;
-  SessionRepository repository=SessionRepository.get(context.getSharedPreferences("chat",MODE_PRIVATE));
+  SharedPreferences prefs=context.getSharedPreferences("chat",MODE_PRIVATE);
+  SessionRepository repository=SessionRepository.get(prefs);
+  JSONArray providers=BackgroundProtection.resumableResponses(context)?ModelStore.read(prefs):new JSONArray();
+  long userStop=providers.length()==0?0:lastUserStop(context);
   try{
    JSONArray all=repository.read();
    Set<String> checkpoints=new HashSet<>();
@@ -557,12 +678,22 @@ public final class ChatGenerationService extends Service {
      catch(JSONException invalid){checkpoints.add(id);continue;}
     }
     session.remove("pendingReply");
-    checkpoints.add(id);
     JSONObject message=draft.optJSONObject("message");
     JSONArray messages=session.optJSONArray("messages");
     if(message==null||messages==null||!draft.optString("branchId").equals(session.optString("activeBranchId"))
-      ||MessageEdits.indexOf(messages,message.optString("id"))>=0)continue;
-    String reason="上次生成被系统终止，请重试。";
+      ||MessageEdits.indexOf(messages,message.optString("id"))>=0){
+     checkpoints.add(id);
+     continue;
+    }
+    Run restored=restoreRun(id,draft,message,providers,userStop);
+    if(restored!=null){
+     try{
+      if(serviceRestart)register(restored);else launch(context,restored);
+      continue;
+     }catch(RuntimeException failure){android.util.Log.w("ChatGeneration","Unable to start reply recovery",failure);}
+    }
+    checkpoints.add(id);
+    String reason="上次生成已中断，请重试。";
     message.put("interrupted",true).put("completionState","interrupted").put("finishReason",reason).put("searchStatus","上次生成已中断 · 可重试");
     if(message.optString("text").isEmpty()&&message.optString("reasoningContent").isEmpty()){
      message.put("text",reason).put("error",true).put("completionState","error");
@@ -572,6 +703,44 @@ public final class ChatGenerationService extends Service {
    }
    if(!checkpoints.isEmpty())repository.replaceAndClear(all,checkpoints);
   }catch(JSONException failure){android.util.Log.e("ChatGeneration","Unable to restore interrupted reply",failure);}
+ }
+
+ static Run restoreRun(String sessionId,JSONObject draft,JSONObject message,JSONArray providers,long userStop){
+  String responseId=draft.optString("responseId"),providerId=draft.optString("providerId"),messageId=message.optString("id");
+  long accepted=draft.optLong("responseAcceptedAt");
+  if(!ChatApiClient.validResumableResponseId(responseId)||providerId.isEmpty()||messageId.isEmpty()||accepted<=userStop)return null;
+  JSONObject provider=ImageToolConfig.findProvider(providers,providerId);
+  if(provider==null)return null;
+  String base=provider.optString("api"),key=provider.optString("apiKey");
+  if(key.trim().isEmpty()||!ChatApiClient.supportsResumableResponses(base))return null;
+
+  Run run=new Run(messageId,sessionId,message.optString("modelId"),"default",message.optLong("timestamp"));
+  run.restoring=true;run.responseId=responseId;run.responseAcceptedAt=accepted;run.providerId=providerId;
+  run.base=base;run.key=key;run.protocol=ChatApiClient.RESPONSES;run.branchId=draft.optString("branchId");
+  run.partial.append(message.optString("text"));
+  run.reasoningText.append(message.optString("reasoningContent"));
+  run.sources=SearchSources.parse(message.optJSONArray("sources"));
+  JSONArray savedTools=message.optJSONArray("toolEvents");
+  for(int i=0;savedTools!=null&&i<savedTools.length();i++)run.toolEvents.put(savedTools.opt(i));
+  run.searchStatus=message.optString("searchStatus");run.searchNote=message.optString("searchNote");
+  run.contextTokens=message.optInt("estimatedInputTokens");run.omittedMessages=message.optInt("omittedMessages");
+  run.configuredModel=message.optJSONObject("pricing");
+  if(run.configuredModel==null)run.configuredModel=new JSONObject();
+  return run;
+ }
+
+ private static long lastUserStop(Context context){
+  if(Build.VERSION.SDK_INT<30)return 0;
+  try{
+   ActivityManager manager=context.getSystemService(ActivityManager.class);
+   for(ApplicationExitInfo exit:manager.getHistoricalProcessExitReasons(context.getPackageName(),0,8)){
+    if(Application.getProcessName().equals(exit.getProcessName())&&
+       (exit.getReason()==ApplicationExitInfo.REASON_USER_REQUESTED||exit.getReason()==ApplicationExitInfo.REASON_USER_STOPPED)){
+     return exit.getTimestamp();
+    }
+   }
+  }catch(RuntimeException unavailable){android.util.Log.d("ChatGeneration","Process exit information unavailable");}
+  return 0;
  }
  private void prepareAttachments(Run run)throws Exception{
   JSONArray messages=run.session==null?null:run.session.optJSONArray("messages");Map<String,JSONObject> entries=new HashMap<>();
@@ -590,11 +759,11 @@ public final class ChatGenerationService extends Service {
      if(payload==null)payload=AttachmentSnapshots.read(this,attachment);
      if(payload==null){if(!"content".equals(Uri.parse(uri).getScheme()))throw new java.io.IOException("附件地址不可读取");payload=AttachmentBatch.payload(getApplicationContext(),attachment);}
      if(AttachmentBatch.isFailure(payload))throw new java.io.IOException(AttachmentBatch.failureMessage(payload));
-     if(!AttachmentSnapshots.isPdfPayload(payload)&&retainedChars+payload.length()>limit){
+     if(!AttachmentSnapshots.isFilePayload(payload)&&retainedChars+payload.length()>limit){
       throw new java.io.IOException("内联附件累计过大，请减少图片或文本文档数量");
      }
      content.put(AttachmentBatch.part(getApplicationContext(),attachment,payload,run.protocol));
-     if(!AttachmentSnapshots.isPdfPayload(payload))retainedChars+=payload.length();
+     if(!AttachmentSnapshots.isFilePayload(payload))retainedChars+=payload.length();
     }catch(Exception unavailable){if(!valid(run)||Thread.currentThread().isInterrupted())return;String reason="附件 "+attachment.optString("displayName","文件")+" 未发送："+ApiFailure.local(unavailable);if(i==latestUser)throw new java.io.IOException(reason);content.put(new JSONObject().put("type","text").put("text",reason));}
    }entry.put("content",content).put("_ocrCache",message.optJSONArray("documentOcr"));
   }
@@ -624,13 +793,17 @@ public final class ChatGenerationService extends Service {
    }
   }catch(JSONException invalid){android.util.Log.e("DocumentOcr","Unable to save recognition result",invalid);}
  }
- @Override public void onTaskRemoved(Intent rootIntent){SessionLaunchPolicy.markTaskRemoved();super.onTaskRemoved(rootIntent);}
+ @Override public void onTaskRemoved(Intent rootIntent){
+  for(Run run:ownedRuns)if(valid(run))persist(run,false,false);
+  SessionLaunchPolicy.markTaskRemoved();
+  super.onTaskRemoved(rootIntent);
+ }
  @Override public void onTimeout(int startId,int type){for(Run run:new ArrayList<>(runs.values()))finish(run,"后台运行时间已达系统限制，请重试。",true,true);}
  @Override public void onDestroy(){
   foreground=false;
   // The process-wide registry can already contain requests waiting for the next service instance.
   for(Run run:new ArrayList<>(ownedRuns))finish(run,"",run.partial.length()==0&&run.reasoningText.length()==0,true);
-  if(network!=null)network.close();main.removeCallbacksAndMessages(null);worker.shutdownNow();if(wake!=null&&wake.isHeld())wake.release();super.onDestroy();
+  if(network!=null)network.close();main.removeCallbacksAndMessages(null);worker.shutdownNow();releaseLocks();super.onDestroy();
  }
  @Override public IBinder onBind(Intent intent){return null;}
 }
