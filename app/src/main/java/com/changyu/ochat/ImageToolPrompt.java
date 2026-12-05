@@ -26,28 +26,53 @@ final class ImageToolPrompt {
     }
 
     static JSONArray prepareHistory(JSONArray history, String targetModel, String userSize) throws JSONException {
-        JSONArray copy = new JSONArray(history.toString());
-        String instruction = buildInstruction(targetModel, userSize);
-        if (copy.length() > 0 && "system".equals(copy.optJSONObject(0).optString("role"))) {
-            JSONObject system = copy.getJSONObject(0);
-            String existing = system.optString("content", "").trim();
-            system.put("content", existing.isEmpty() ? instruction : existing + "\n\n" + instruction);
-        } else {
-            JSONArray out = new JSONArray();
+        return prepareHistory(history, targetModel, userSize, 0);
+    }
+
+    static JSONArray prepareHistory(JSONArray history, String targetModel, String userSize, int referenceImageCount) throws JSONException {
+        // Preserve live FileAttachmentData instances (never round-trip through JSONArray.toString()).
+        JSONArray out = new JSONArray();
+        String instruction = buildInstruction(targetModel, userSize, referenceImageCount);
+        boolean merged = history.length() > 0 && history.optJSONObject(0) != null
+                && "system".equals(history.optJSONObject(0).optString("role"));
+        if (!merged) {
             out.put(new JSONObject().put("role", "system").put("content", instruction));
-            for (int i = 0; i < copy.length(); i++) out.put(copy.get(i));
-            copy = out;
+        }
+        for (int i = 0; i < history.length(); i++) {
+            JSONObject item = history.optJSONObject(i);
+            if (i == 0 && merged) {
+                JSONObject system = copyObject(item);
+                String existing = item.optString("content", "").trim();
+                system.put("content", existing.isEmpty() ? instruction : existing + "\n\n" + instruction);
+                out.put(system);
+            } else {
+                out.put(history.get(i));
+            }
+        }
+        return out;
+    }
+
+    private static JSONObject copyObject(JSONObject source) throws JSONException {
+        JSONObject copy = new JSONObject();
+        java.util.Iterator<String> keys = source.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            copy.put(key, source.get(key));
         }
         return copy;
     }
 
-    private static String buildInstruction(String targetModel, String userSize) {
+    private static String buildInstruction(String targetModel, String userSize, int referenceImageCount) {
         StringBuilder sb = new StringBuilder();
         sb.append("用户已开启「生成图片」工具，即将调用客户端图片生成模型");
         if (targetModel != null && !targetModel.trim().isEmpty()) {
             sb.append("（").append(targetModel.trim()).append("）");
         }
         sb.append("。\n");
+        if (referenceImageCount > 0) {
+            sb.append("用户本轮附带了 ").append(referenceImageCount)
+                    .append(" 张参考图，客户端会将这些参考图直接原样传给生图模型。\n");
+        }
         sb.append("请你先分析用户的最新请求以及上下文（包括引用或附件内容），提炼并编写一段具体、清晰、画面感强、可直接用于生图模型的提示词。\n");
         sb.append("要求：\n");
         sb.append("1. 只输出一个 JSON 对象，不要在 JSON 外附加多余说明或解释。\n");
@@ -59,7 +84,11 @@ final class ImageToolPrompt {
             sb.append("仅当用户明确要求画幅/横竖屏时填写 1:1 / 16:9 / 9:16 / 4:3 / 3:4，否则留空字符串");
         }
         sb.append("\",\"reply\":\"给用户的一句简短中文说明\"}\n");
-        sb.append("3. prompt 必须是独立完整的画面描述，不能包含“按上面说的”“延续刚才”等指代词；若用户要求图片中出现特定文字，请原样保留该文字。\n");
+        if (referenceImageCount > 0) {
+            sb.append("3. 请明确说明参考图中的哪些主体、人物特征、构图或风格需要保留，以及需要修改、替换或新增的具体细节；若用户要求图片中出现特定文字，请原样保留该文字。\n");
+        } else {
+            sb.append("3. prompt 必须是独立完整的画面描述，不能包含“按上面说的”“延续刚才”等指代词；若用户要求图片中出现特定文字，请原样保留该文字。\n");
+        }
         sb.append("4. 严禁输出 Markdown 以外的无关前后缀。");
         return sb.toString();
     }

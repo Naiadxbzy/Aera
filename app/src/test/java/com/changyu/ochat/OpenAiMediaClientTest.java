@@ -91,4 +91,88 @@ public class OpenAiMediaClientTest {
             } catch(IOException expected) { assertFalse(output.exists()); assertTrue(api.requests.isEmpty()); }
         }
     }
+
+    @Test public void singleReferenceImageUsesEditsMultipartEndpointLosslessly() throws Exception {
+        byte[] refPng = new byte[PNG.length + 12];
+        System.arraycopy(PNG, 0, refPng, 0, PNG.length);
+        System.arraycopy("LOSSLESS_REF".getBytes(StandardCharsets.US_ASCII), 0, refPng, PNG.length, 12);
+        File refFile = new File(files.getRoot(), "ref_single.img");
+        Files.write(refFile.toPath(), refPng);
+        try (MediaFixtureServer api = new MediaFixtureServer()) {
+            AtomicReference<byte[]> rawBody = new AtomicReference<>();
+            AtomicReference<String> contentType = new AtomicReference<>(), auth = new AtomicReference<>();
+            api.createContext("/v1/images/edits", e -> {
+                auth.set(e.headers.get("Authorization"));
+                contentType.set(e.headers.get("Content-Type"));
+                rawBody.set(e.body);
+                e.respond(200, json(new JSONObject().put("data", new JSONArray().put(
+                        new JSONObject().put("b64_json", Base64.getEncoder().encodeToString(PNG))))));
+            });
+            File output = new File(files.getRoot(), "edited-single");
+            MediaGenerationClient.ReferenceImage ref = new MediaGenerationClient.ReferenceImage(refFile, "image/png", "sketch.png");
+            String mime = MediaGenerationClient.generate(provider(api.base()), "gpt-image-1", "转为油画风格", false,
+                    "1024x1024", 0, "", output, java.util.Collections.singletonList(ref),
+                    new ChatApiClient.CancellationHandle(), (id, status) -> {});
+            assertEquals("image/png", mime);
+            assertArrayEquals(PNG, Files.readAllBytes(output.toPath()));
+            assertEquals(java.util.Collections.singletonList("POST /v1/images/edits"), api.requests);
+            assertEquals("Bearer fixture-secret", auth.get());
+            assertTrue(contentType.get().startsWith("multipart/form-data"));
+            String asText = new String(rawBody.get(), StandardCharsets.UTF_8);
+            assertTrue(asText.contains("name=\"model\""));
+            assertTrue(asText.contains("gpt-image-1"));
+            assertTrue(asText.contains("name=\"prompt\""));
+            assertTrue(asText.contains("转为油画风格"));
+            assertTrue(asText.contains("name=\"size\""));
+            assertTrue(asText.contains("1024x1024"));
+            assertTrue(asText.contains("name=\"image\"; filename=\"sketch.png\""));
+            assertTrue(asText.contains("Content-Type: image/png"));
+            assertTrue("Multipart body must contain exact lossless reference PNG bytes", containsBytes(rawBody.get(), refPng));
+        }
+    }
+
+    @Test public void multipleReferenceImagesUseImageArrayFieldWithLosslessBytes() throws Exception {
+        byte[] ref1Bytes = new byte[PNG.length + 6];
+        System.arraycopy(PNG, 0, ref1Bytes, 0, PNG.length);
+        System.arraycopy("REF_01".getBytes(StandardCharsets.US_ASCII), 0, ref1Bytes, PNG.length, 6);
+        byte[] ref2Bytes = new byte[]{(byte) 0xff, (byte) 0xd8, (byte) 0xff, (byte) 0xe0, 'R', 'E', 'F', '_', '0', '2', (byte) 0xff, (byte) 0xd9};
+        File ref1File = new File(files.getRoot(), "ref_1.img");
+        File ref2File = new File(files.getRoot(), "ref_2.img");
+        Files.write(ref1File.toPath(), ref1Bytes);
+        Files.write(ref2File.toPath(), ref2Bytes);
+        try (MediaFixtureServer api = new MediaFixtureServer()) {
+            AtomicReference<byte[]> rawBody = new AtomicReference<>();
+            api.createContext("/v1/images/edits", e -> {
+                rawBody.set(e.body);
+                e.respond(200, json(new JSONObject().put("data", new JSONArray().put(
+                        new JSONObject().put("b64_json", Base64.getEncoder().encodeToString(PNG))))));
+            });
+            JSONObject editsBaseProvider = new JSONObject().put("api", api.base() + "/v1/images/edits").put("apiKey", "fixture-secret");
+            File output = new File(files.getRoot(), "edited-multi");
+            java.util.List<MediaGenerationClient.ReferenceImage> refs = java.util.Arrays.asList(
+                    new MediaGenerationClient.ReferenceImage(ref1File, "image/png", "character.png"),
+                    new MediaGenerationClient.ReferenceImage(ref2File, "image/jpeg", "scene.jpeg"));
+            MediaGenerationClient.generate(editsBaseProvider, "gpt-image-1", "将角色放进场景中", false,
+                    "", 0, "", output, refs, null, (id, status) -> {});
+            assertEquals(java.util.Collections.singletonList("POST /v1/images/edits"), api.requests);
+            String asText = new String(rawBody.get(), StandardCharsets.UTF_8);
+            assertTrue(asText.contains("name=\"image[]\"; filename=\"character.png\""));
+            assertTrue(asText.contains("Content-Type: image/png"));
+            assertTrue(asText.contains("name=\"image[]\"; filename=\"scene.jpg\""));
+            assertTrue(asText.contains("Content-Type: image/jpeg"));
+            assertTrue("First reference image bytes must be lossless", containsBytes(rawBody.get(), ref1Bytes));
+            assertTrue("Second reference image bytes must be lossless", containsBytes(rawBody.get(), ref2Bytes));
+        }
+    }
+
+    private static boolean containsBytes(byte[] haystack, byte[] needle) {
+        outer:
+        for (int i = 0; i <= haystack.length - needle.length; i++) {
+            for (int j = 0; j < needle.length; j++) {
+                if (haystack[i + j] != needle[j]) continue outer;
+            }
+            return true;
+        }
+        return false;
+    }
 }

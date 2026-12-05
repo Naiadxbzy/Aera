@@ -2,6 +2,8 @@ package com.changyu.ochat;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 import okhttp3.HttpUrl;
 import org.json.JSONArray;
@@ -13,6 +15,14 @@ final class GeminiMediaClient {
 
     static String run(MediaHttp http, String base, String model, String prompt, boolean video,
                       String size, int seconds, String resumeId, File destination,
+                      MediaGenerationClient.Progress progress) throws Exception {
+        return run(http, base, model, prompt, video, size, seconds, resumeId, destination,
+                Collections.emptyList(), progress);
+    }
+
+    static String run(MediaHttp http, String base, String model, String prompt, boolean video,
+                      String size, int seconds, String resumeId, File destination,
+                      List<MediaGenerationClient.ReferenceImage> references,
                       MediaGenerationClient.Progress progress) throws Exception {
         String api = apiRoot(base);
         String type = video ? "video" : "image";
@@ -31,8 +41,23 @@ final class GeminiMediaClient {
                 String ratio = aspectRatio(size);
                 format.put("aspect_ratio", ratio);
             }
+            Object input;
+            if (references != null && !references.isEmpty()) {
+                JSONArray blocks = new JSONArray();
+                for (MediaGenerationClient.ReferenceImage ref : references) {
+                    ref.data.validate();
+                    blocks.put(new JSONObject()
+                            .put("type", "image")
+                            .put("data", ref.data.base64())
+                            .put("mime_type", ref.data.mime));
+                }
+                blocks.put(new JSONObject().put("type", "text").put("text", prompt));
+                input = blocks;
+            } else {
+                input = prompt;
+            }
             JSONObject request = new JSONObject().put("model", model.replaceFirst("^models/", ""))
-                    .put("input", prompt).put("response_format", format);
+                    .put("input", input).put("response_format", format);
             result = http.json(api + "/interactions", request);
         } else {
             if (!remote.matches("interactions/[A-Za-z0-9_.~-]+")) throw new IOException("任务编号无效");

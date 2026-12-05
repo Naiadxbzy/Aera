@@ -1,5 +1,7 @@
 package com.changyu.ochat;
 
+import android.content.Context;
+import android.graphics.Rect;
 import android.os.SystemClock;
 import android.view.*;
 import android.widget.ScrollView;
@@ -7,11 +9,23 @@ import java.util.function.Consumer;
 
 /** Tracks an explicit reading gesture and retargets one animation as the answer grows. */
 final class FollowOutput {
+ /** Suppresses focus/setText auto-scroll jumps and coordinates flings with FollowOutput. */
+ static final class ConversationScrollView extends ScrollView {
+  private FollowOutput follow;
+  ConversationScrollView(Context context){super(context);}
+  void attachFollow(FollowOutput follow){this.follow=follow;}
+  @Override protected int computeScrollDeltaToGetChildRectOnScreen(Rect rect){return 0;}
+  @Override public void fling(int velocityY){
+   if(follow!=null&&!follow.allowFling(velocityY))return;
+   super.fling(velocityY);
+  }
+ }
+
  private final ScrollView scroll;
  private final Consumer<Boolean> detached;
  private final int touchSlop;
  private boolean following=true,pending,touching;
- private float downX,downY;
+ private float downX,minY;
  private long lastFrame;
  private final Runnable tick=this::flush;
 
@@ -19,6 +33,7 @@ final class FollowOutput {
   this.scroll=scroll;
   this.detached=detached;
   touchSlop=ViewConfiguration.get(scroll.getContext()).getScaledTouchSlop();
+  if(scroll instanceof ConversationScrollView)((ConversationScrollView)scroll).attachFollow(this);
   scroll.setOnGenericMotionListener((view,event)->{
    if(event.getAction()==MotionEvent.ACTION_SCROLL&&event.getAxisValue(MotionEvent.AXIS_VSCROLL)>0)detach();
    return false;
@@ -33,12 +48,14 @@ final class FollowOutput {
     touching=inConversation;
     if(touching){
      cancel();
-     downX=event.getRawX();downY=event.getRawY();
+     downX=event.getRawX();minY=event.getRawY();
     }
     break;
    case MotionEvent.ACTION_MOVE:
     if(touching){
-     float distance=event.getRawY()-downY;
+     float rawY=event.getRawY();
+     if(rawY<minY)minY=rawY;
+     float distance=rawY-minY;
      if(distance>touchSlop&&distance>Math.abs(event.getRawX()-downX)&&bottom()>0)detach();
     }
     break;
@@ -48,6 +65,22 @@ final class FollowOutput {
     changed();
     break;
   }
+ }
+
+ boolean allowFling(int velocityY){
+  if(!following)return true;
+  if(velocityY<0){
+   detach();
+   return true;
+  }
+  changed();
+  return false;
+ }
+
+ private void stopFling(){
+  if(scroll.getChildCount()==0)return;
+  scroll.smoothScrollBy(0,0);
+  scroll.smoothScrollBy(0,0);
  }
 
  private void flush(){
@@ -70,8 +103,8 @@ final class FollowOutput {
  boolean nearBottom(){return bottom()-scroll.getScrollY()<=48*scroll.getResources().getDisplayMetrics().density;}
  boolean following(){return following;}
  void begin(){if(nearBottom())resume();else detach();}
- void resume(){following=true;detached.accept(false);changed();}
+ void resume(){following=true;detached.accept(false);stopFling();changed();}
  void detach(){if(!following)return;following=false;cancel();detached.accept(true);}
  void cancel(){scroll.removeCallbacks(tick);pending=false;lastFrame=0;}
- void changed(){if(following&&!pending&&!touching){pending=true;scroll.postOnAnimation(tick);}}
+ void changed(){if(following&&!pending&&!touching&&bottom()!=scroll.getScrollY()){pending=true;scroll.postOnAnimation(tick);}}
 }

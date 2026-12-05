@@ -40,6 +40,82 @@ public class PdfServiceAttachmentRegressionTest {
  @Test public void persistedSnapshotSurvivesMissingOriginalAndEmptyPreparedMap()throws Exception{exercise(SNAPSHOT);}
  @Test public void missingCurrentPdfStopsBeforeCallingModelWithExplicitError()throws Exception{exercise(MISSING_CURRENT_FILE);}
 
+ @Test public void duplicateNamedAndDuplicateUriPdfsAreBothRetainedAndSentIntact()throws Exception{
+  Context context=InstrumentationRegistry.getInstrumentation().getTargetContext();
+  SharedPreferences prefs=context.getSharedPreferences("chat",Context.MODE_PRIVATE);
+  SessionRepository repository=SessionRepository.get(prefs);repository.flush();
+  assertNull("device regression must not interrupt an existing generation",ChatGenerationService.active());
+  Map<String,?> backup=new HashMap<>(prefs.getAll());
+  File firstFile=null,secondFile=null;JSONObject d1=null,d2=null;ActivityScenario<MainActivity> scenario=null;
+  ChatGenerationService.Run[] request={null};CaptureTransport transport=new CaptureTransport();
+  try{
+   File directory=new File(context.getFilesDir(),"imported_attachments");assertTrue(directory.isDirectory()||directory.mkdirs());
+   firstFile=File.createTempFile("dup-pdf-a-",".pdf",directory);
+   secondFile=File.createTempFile("dup-pdf-b-",".pdf",directory);
+   byte[] pdf1="%PDF-1.7\n1 0 obj\n<< /Info (FIRST_CONTRACT) >>\nendobj\n%%EOF\n".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+   byte[] pdf2="%PDF-1.7\n1 0 obj\n<< /Info (SECOND_CONTRACT) >>\nendobj\n%%EOF\n".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+   try(FileOutputStream out=new FileOutputStream(firstFile)){out.write(pdf1);}
+   try(FileOutputStream out=new FileOutputStream(secondFile)){out.write(pdf2);}
+   Uri uri1=FileProvider.getUriForFile(context,context.getPackageName()+".attachments",firstFile);
+   Uri uri2=FileProvider.getUriForFile(context,context.getPackageName()+".attachments",secondFile);
+
+   // Two descriptors sharing the same URI must get distinct unique attachment keys.
+   JSONObject sameUriA=AttachmentBatch.descriptor(context.getContentResolver(),uri1).put("displayName","合同.pdf");
+   JSONObject sameUriB=AttachmentBatch.descriptor(context.getContentResolver(),uri1).put("displayName","合同.pdf");
+   assertFalse(AttachmentBatch.attachmentKey(sameUriA).isEmpty());
+   assertNotEquals(AttachmentBatch.attachmentKey(sameUriA),AttachmentBatch.attachmentKey(sameUriB));
+
+   d1=AttachmentBatch.descriptor(context.getContentResolver(),uri1).put("displayName","合同.pdf");
+   d2=AttachmentBatch.descriptor(context.getContentResolver(),uri2).put("displayName","合同.pdf");
+   Map<String,String> prepared=new HashMap<>();
+   prepared.put(AttachmentBatch.attachmentKey(d1),AttachmentBatch.payload(context,d1));
+   prepared.put(AttachmentBatch.attachmentKey(d2),AttachmentBatch.payload(context,d2));
+
+   String sessionId="dup-pdf-"+UUID.randomUUID(),messageId="dup-user-"+UUID.randomUUID();
+   JSONObject message=new JSONObject().put("id",messageId).put("user",true).put("text","Compare both contracts.")
+    .put("timestamp",System.currentTimeMillis()).put("attachments",new JSONArray().put(d1).put(d2));
+   JSONObject session=new JSONObject().put("id",sessionId).put("title","Duplicate PDF regression").put("messages",new JSONArray().put(message));
+   prefs.edit().clear().putString("sessions",new JSONArray().put(session).toString()).putString("currentSessionId",sessionId).commit();
+   JSONObject restored=MessageEdits.findSession(new JSONArray(prefs.getString("sessions","[]")),sessionId);
+
+   scenario=ActivityScenario.launch(MainActivity.class);
+   scenario.onActivity(activity->{
+    try{
+     ChatGenerationService.Run run=new ChatGenerationService.Run(sessionId,"gpt-4o","default",System.currentTimeMillis());
+     run.client=transport;run.base="https://unused.invalid/v1";run.key="fixture";run.protocol=ChatApiClient.CHAT_COMPLETIONS;
+     run.outputTokens="512";run.session=restored;run.branchId=restored.optString("activeBranchId");
+     run.prepared=prepared;run.history=ChatGenerationService.history(restored,"");request[0]=run;
+     ChatGenerationService.launch(activity,run);
+    }catch(Exception failure){throw new AssertionError(failure);}
+   });
+   awaitFinished(request[0]);repository.flush();
+   assertFalse(request[0].partial.toString(),request[0].error);
+   assertEquals(1,transport.requests);
+   assertNotNull(transport.sent);
+
+   // Serialize through ChatApiClient and verify both PDFs arrive with distinct filenames and exact bytes.
+   JSONObject wireBody=new ChatApiClient().requestBody("gpt-4o",transport.sent,.7,512,1,"default",ChatApiClient.CHAT_COMPLETIONS,SearchOptions.OFF);
+   okio.Buffer buffer=new okio.Buffer();
+   JsonRequestBody.create(wireBody,okhttp3.MediaType.get("application/json; charset=utf-8")).writeTo(buffer);
+   JSONArray content=new JSONObject(buffer.readUtf8()).getJSONArray("messages").getJSONObject(0).getJSONArray("content");
+   assertEquals(3,content.length());
+   JSONObject file1=content.getJSONObject(1).getJSONObject("file");
+   JSONObject file2=content.getJSONObject(2).getJSONObject("file");
+   assertEquals("合同.pdf",file1.getString("filename"));
+   assertEquals("合同 (2).pdf",file2.getString("filename"));
+   assertArrayEquals(pdf1,Base64.decode(file1.getString("file_data").substring("data:application/pdf;base64,".length()),Base64.DEFAULT));
+   assertArrayEquals(pdf2,Base64.decode(file2.getString("file_data").substring("data:application/pdf;base64,".length()),Base64.DEFAULT));
+  }finally{
+   if(request[0]!=null&&!request[0].finished){ChatGenerationService.stop(context,request[0]);awaitFinished(request[0]);}
+   if(scenario!=null)scenario.close();
+   repository.flush();restore(prefs,backup);
+   if(d1!=null)AttachmentSnapshots.discard(context,d1);
+   if(d2!=null)AttachmentSnapshots.discard(context,d2);
+   if(firstFile!=null)firstFile.delete();
+   if(secondFile!=null)secondFile.delete();
+  }
+ }
+
  private void exercise(int mode)throws Exception{
   Context context=InstrumentationRegistry.getInstrumentation().getTargetContext();
   SharedPreferences prefs=context.getSharedPreferences("chat",Context.MODE_PRIVATE);

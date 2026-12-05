@@ -27,7 +27,7 @@ final class MediaHttp {
     private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
     private static final OkHttpClient CLIENT = new OkHttpClient.Builder()
             .connectTimeout(25, TimeUnit.SECONDS).readTimeout(10, TimeUnit.MINUTES)
-            .writeTimeout(1, TimeUnit.MINUTES).callTimeout(15, TimeUnit.MINUTES)
+            .writeTimeout(2, TimeUnit.MINUTES).callTimeout(15, TimeUnit.MINUTES)
             .pingInterval(25, TimeUnit.SECONDS)
             .retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false).build();
     static int pingIntervalMillis() { return CLIENT.pingIntervalMillis(); }
@@ -43,7 +43,7 @@ final class MediaHttp {
     }
 
     JSONObject json(String address, JSONObject data) throws Exception {
-        RequestBody body = data == null ? null : RequestBody.create(data.toString(), JSON);
+        RequestBody body = data == null ? null : JsonRequestBody.create(data, JSON);
         return requestJson(address, body);
     }
 

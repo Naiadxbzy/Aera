@@ -278,7 +278,7 @@ public class MainActivity extends AppCompatActivity {
    else startActivity(MediaStudioActivity.intent(this,id,scoped().getString("providerId","")));
   });
  }
- private View buildConversation(){conversationScroll=new ScrollView(this);conversationScroll.setFillViewport(true);conversationScroll.setClipToPadding(false);conversationScroll.setVerticalScrollBarEnabled(false);messageList=new LinearLayout(this);messageList.setOrientation(LinearLayout.VERTICAL);messageList.setPadding(dp(24),dp(16),dp(24),dp(24));LinearLayout w=new LinearLayout(this);w.setOrientation(LinearLayout.VERTICAL);w.setGravity(Gravity.CENTER_HORIZONTAL);w.setPadding(0,dp(52),0,dp(32));if(HomeCopy.isIconMode(prefs)){ImageView welcome=WelcomeImage.create(this,prefs.getString("welcomeImageUri",""),prefs.getString("welcomeImageShape","circle"));if(welcome!=null)w.addView(welcome,new LinearLayout.LayoutParams(dp(76),dp(76)));else w.addView(label(HomeCopy.get(prefs,"welcomeSymbol"),38,purple,true));}else{TextView welcomeTitle=label(HomeCopy.get(prefs,"welcomeTitle"),26,ink,true);welcomeTitle.setGravity(Gravity.CENTER);w.addView(welcomeTitle);TextView welcomeBody=label(HomeCopy.get(prefs,"welcomeBody"),15,muted,false);welcomeBody.setGravity(Gravity.CENTER);welcomeBody.setLineSpacing(dp(4),1.15f);welcomeBody.setPadding(dp(16),dp(16),dp(16),0);w.addView(welcomeBody);}messageList.addView(w,new LinearLayout.LayoutParams(-1,-2));messageList.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->w.setVisibility(messageList.getChildCount()>1?View.GONE:View.VISIBLE));conversationScroll.addView(messageList);conversationScroll.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);FrameLayout host=new FrameLayout(this);host.addView(conversationScroll,new FrameLayout.LayoutParams(-1,-1));bottomButton=vectorButton(R.drawable.ic_arrow_down,"回到底部",muted);bottomButton.setBackground(roundDrawable(card,20));bottomButton.setVisibility(View.INVISIBLE);FrameLayout.LayoutParams buttonParams=new FrameLayout.LayoutParams(dp(40),dp(40),Gravity.BOTTOM|Gravity.RIGHT);buttonParams.setMargins(dp(12),dp(12),dp(12),dp(12));host.addView(bottomButton,buttonParams);follow=new FollowOutput(conversationScroll,detached->updateBottomButton());conversationScroll.setOnScrollChangeListener((v,x,y,oldX,oldY)->updateBottomButton());conversationScroll.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->updateBottomButton());messageList.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->updateBottomButton());bottomButton.setOnClickListener(v->jumpToBottom());return host;}
+ private View buildConversation(){conversationScroll=new FollowOutput.ConversationScrollView(this);conversationScroll.setFillViewport(true);conversationScroll.setClipToPadding(false);conversationScroll.setVerticalScrollBarEnabled(false);messageList=new LinearLayout(this);messageList.setOrientation(LinearLayout.VERTICAL);messageList.setPadding(dp(24),dp(16),dp(24),dp(24));LinearLayout w=new LinearLayout(this);w.setOrientation(LinearLayout.VERTICAL);w.setGravity(Gravity.CENTER_HORIZONTAL);w.setPadding(0,dp(52),0,dp(32));if(HomeCopy.isIconMode(prefs)){ImageView welcome=WelcomeImage.create(this,prefs.getString("welcomeImageUri",""),prefs.getString("welcomeImageShape","circle"));if(welcome!=null)w.addView(welcome,new LinearLayout.LayoutParams(dp(76),dp(76)));else w.addView(label(HomeCopy.get(prefs,"welcomeSymbol"),38,purple,true));}else{TextView welcomeTitle=label(HomeCopy.get(prefs,"welcomeTitle"),26,ink,true);welcomeTitle.setGravity(Gravity.CENTER);w.addView(welcomeTitle);TextView welcomeBody=label(HomeCopy.get(prefs,"welcomeBody"),15,muted,false);welcomeBody.setGravity(Gravity.CENTER);welcomeBody.setLineSpacing(dp(4),1.15f);welcomeBody.setPadding(dp(16),dp(16),dp(16),0);w.addView(welcomeBody);}messageList.addView(w,new LinearLayout.LayoutParams(-1,-2));messageList.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->w.setVisibility(messageList.getChildCount()>1?View.GONE:View.VISIBLE));conversationScroll.addView(messageList);conversationScroll.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);FrameLayout host=new FrameLayout(this);host.addView(conversationScroll,new FrameLayout.LayoutParams(-1,-1));bottomButton=vectorButton(R.drawable.ic_arrow_down,"回到底部",muted);bottomButton.setBackground(roundDrawable(card,20));bottomButton.setVisibility(View.INVISIBLE);FrameLayout.LayoutParams buttonParams=new FrameLayout.LayoutParams(dp(40),dp(40),Gravity.BOTTOM|Gravity.RIGHT);buttonParams.setMargins(dp(12),dp(12),dp(12),dp(12));host.addView(bottomButton,buttonParams);follow=new FollowOutput(conversationScroll,detached->updateBottomButton());conversationScroll.setOnScrollChangeListener((v,x,y,oldX,oldY)->updateBottomButton());conversationScroll.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->updateBottomButton());messageList.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->updateBottomButton());bottomButton.setOnClickListener(v->jumpToBottom());return host;}
  private void updateBottomButton(){
   if(follow==null||bottomButton==null)return;
   int distance=Math.max(0,follow.bottom()-conversationScroll.getScrollY());
@@ -384,7 +384,7 @@ public class MainActivity extends AppCompatActivity {
    UiStyle.textIfChanged(imageToolSummary,caption);
    UiStyle.clickable(imageToolButton,pillBg,14,false);
    imageToolButton.setImageTintList(android.content.res.ColorStateList.valueOf(ThemePalette.readable(purple,pillBg)));
-   if(composer!=null)composer.setHint(config.isAiMode()?"描述你想要的图片，AI 会分析并编写提示词…":"直接输入生图提示词…");
+   if(composer!=null)composer.setHint(config.isAiMode()?"描述你想要的图片（可附加参考图），AI 会分析并编写提示词…":"直接输入生图提示词（可附加参考图）…");
   }else{
    android.util.TypedValue background=new android.util.TypedValue();
    getTheme().resolveAttribute(android.R.attr.selectableItemBackgroundBorderless,background,true);
@@ -611,13 +611,11 @@ public class MainActivity extends AppCompatActivity {
  }
 
  private void mergeDraftAttachments(List<JSONObject> imported,List<JSONObject> draft,List<String> errors){
-  Set<String> sources=new HashSet<>();
-  for(JSONObject item:draft)sources.add(item.optString("sourceUri",item.optString("uri")));
+  boolean overflowed=false;
   for(JSONObject item:imported){
-   String source=item.optString("sourceUri",item.optString("uri"));
-   if(!sources.contains(source)&&draft.size()<AttachmentBatch.MAX_COUNT){sources.add(source);draft.add(item);}
+   if(draft.size()<AttachmentBatch.MAX_COUNT){draft.add(item);}
    else{
-    if(!sources.contains(source))errors.add("最多添加 "+AttachmentBatch.MAX_COUNT+" 个附件");
+    if(!overflowed){errors.add("最多添加 "+AttachmentBatch.MAX_COUNT+" 个附件");overflowed=true;}
     AttachmentSelection.discard(getApplicationContext(),item);
    }
   }
@@ -641,8 +639,7 @@ public class MainActivity extends AppCompatActivity {
   List<Uri> uris=new ArrayList<>();List<String> rejected=new ArrayList<>();
   for(Uri uri:request.uris){
    if(!"content".equals(uri.getScheme())){rejected.add("文件管理器未提供可读取的文件地址");continue;}
-   boolean duplicate=false;for(JSONObject d:pendingAttachments)if(uri.toString().equals(d.optString("sourceUri",d.optString("uri"))))duplicate=true;
-   if(duplicate)continue;if(pendingAttachments.size()+uris.size()>=AttachmentBatch.MAX_COUNT){rejected.add("最多添加 "+AttachmentBatch.MAX_COUNT+" 个附件");continue;}uris.add(uri);
+   if(pendingAttachments.size()+uris.size()>=AttachmentBatch.MAX_COUNT){rejected.add("最多添加 "+AttachmentBatch.MAX_COUNT+" 个附件");continue;}uris.add(uri);
   }
   if(uris.isEmpty()){if(!rejected.isEmpty())showAttachmentImportErrors(rejected);preparePendingAttachments(()->finishAttachmentImport(request));return;}
   final int generation=++attachmentGeneration;if(attachmentTask!=null)attachmentTask.cancel(true);attachmentLoading=true;renderAttachmentPreview();updateSendButton();
@@ -673,22 +670,23 @@ public class MainActivity extends AppCompatActivity {
  private void preparePendingAttachments(Runnable ready){
   final int generation=++attachmentGeneration;if(attachmentTask!=null)attachmentTask.cancel(true);attachmentLoading=!pendingAttachments.isEmpty();preparedAttachments.clear();renderAttachmentPreview();
   scheduleComposerDraft();
-  final List<JSONObject> captured=new ArrayList<>();try{for(JSONObject d:pendingAttachments)captured.add(new JSONObject(d.toString()));}catch(JSONException error){attachmentLoading=false;return;}
+  final List<JSONObject> captured=new ArrayList<>();try{for(JSONObject d:pendingAttachments){AttachmentBatch.ensureKey(d);captured.add(new JSONObject(d.toString()));}}catch(JSONException error){attachmentLoading=false;return;}
   attachmentTask=attachmentWorker.submit(()->{
    Map<String,String> payloads=new HashMap<>();Map<String,JSONObject> snapshots=new HashMap<>();List<JSONObject> createdSnapshots=new ArrayList<>();boolean notice=false;
    for(JSONObject d:captured){
     if(generation!=attachmentGeneration||Thread.currentThread().isInterrupted()){discardPreparedSnapshots(createdSnapshots);return;}
+    String key=AttachmentBatch.attachmentKey(d);
     String p;try{
      p=AttachmentSnapshots.read(getApplicationContext(),d);boolean hadSnapshot=p!=null;if(p==null)p=AttachmentBatch.payload(getApplicationContext(),d);
      if(!hadSnapshot){AttachmentSnapshots.capture(getApplicationContext(),d,p);if(!d.optString("payloadSnapshotFile").isEmpty())createdSnapshots.add(d);}
-     snapshots.put(d.optString("uri"),d);
+     snapshots.put(key,d);
     }catch(Exception error){p=AttachmentBatch.failure(error.getMessage()==null?"附件不可用，请重新选择":error.getMessage());}
-    if(AttachmentBatch.isFailure(p))notice=true;payloads.put(d.optString("uri"),p);
+    if(AttachmentBatch.isFailure(p))notice=true;payloads.put(key,p);
    }
    final boolean warn=notice;
    runOnUiThread(()->{
     if(isDestroyed()||generation!=attachmentGeneration){discardPreparedSnapshots(createdSnapshots);return;}
-    for(int i=0;i<pendingAttachments.size();i++){JSONObject updated=snapshots.get(pendingAttachments.get(i).optString("uri"));if(updated!=null)pendingAttachments.set(i,updated);}
+    for(int i=0;i<pendingAttachments.size();i++){JSONObject updated=snapshots.get(AttachmentBatch.attachmentKey(pendingAttachments.get(i)));if(updated!=null)pendingAttachments.set(i,updated);}
     preparedAttachments.putAll(payloads);attachmentLoading=false;renderAttachmentPreview();updateSendButton();
     scheduleComposerDraft();
     if(warn)Toast.makeText(this,"部分附件无法发送，请查看提示并移除或更换",Toast.LENGTH_LONG).show();
@@ -794,7 +792,6 @@ public class MainActivity extends AppCompatActivity {
   }
  }
  private void removePendingAttachment(JSONObject descriptor){
-  String source=descriptor.optString("sourceUri",descriptor.optString("uri"));if(activeAttachmentImport!=null)activeAttachmentImport.uris.removeIf(uri->source.equals(uri.toString()));for(IncomingShare.Request request:attachmentImports)request.uris.removeIf(uri->source.equals(uri.toString()));
   pendingAttachments.remove(descriptor);preparePendingAttachments();AttachmentSelection.discard(getApplicationContext(),descriptor);
  }
 
@@ -879,14 +876,14 @@ public class MainActivity extends AppCompatActivity {
  }
  private void sendMessage(){
   if(attachmentLoading||activeAttachmentImport!=null||!attachmentImports.isEmpty()){Toast.makeText(this,"附件正在准备，请稍候",Toast.LENGTH_SHORT).show();return;}
-  for(JSONObject attachment:pendingAttachments){String payload=preparedAttachments.get(attachment.optString("uri"));if(payload==null||AttachmentBatch.isFailure(payload)){Toast.makeText(this,payload==null?"附件尚未准备完成":AttachmentBatch.failureMessage(payload),Toast.LENGTH_LONG).show();return;}}
+  for(JSONObject attachment:pendingAttachments){String payload=preparedAttachments.get(AttachmentBatch.attachmentKey(attachment));if(payload==null||AttachmentBatch.isFailure(payload)){Toast.makeText(this,payload==null?"附件尚未准备完成":AttachmentBatch.failureMessage(payload),Toast.LENGTH_LONG).show();return;}}
   String text=composer.getText().toString().trim();if(text.isEmpty()&&pendingAttachments.isEmpty())return;
   ImageToolConfig activeImageTool=currentImageTool();
   if(activeImageTool!=null&&!activeImageTool.isAiMode()&&text.isEmpty()){Toast.makeText(this,"请输入图片生成提示词",Toast.LENGTH_SHORT).show();return;}
   if(!preflight(false,activeImageTool,this::sendMessage))return;
   String sent=text.isEmpty()?"已添加附件":text;JSONArray descriptors=new JSONArray();
   long inlineCharacters=0;
-  try{for(JSONObject d:pendingAttachments){JSONObject copy=new JSONObject(d.toString());String payload=preparedAttachments.get(d.optString("uri"));if(payload!=null&&!AttachmentSnapshots.has(copy)&&!AttachmentSnapshots.isFilePayload(payload))copy.put("payloadSnapshot",payload);
+  try{for(JSONObject d:pendingAttachments){JSONObject copy=new JSONObject(d.toString());String payload=preparedAttachments.get(AttachmentBatch.attachmentKey(d));if(payload!=null&&!AttachmentSnapshots.has(copy)&&!AttachmentSnapshots.isFilePayload(payload))copy.put("payloadSnapshot",payload);
     if(payload!=null&&!AttachmentSnapshots.isFilePayload(payload))inlineCharacters+=payload.length();
     descriptors.put(copy);
    }
@@ -913,9 +910,19 @@ public class MainActivity extends AppCompatActivity {
   Map<String,String> payloads=new HashMap<>(preparedAttachments);
   clearSentComposer();
   JSONObject session=MessageEdits.findSession(readSessions(),sessionId);if(session!=null){
-   int y=conversationScroll.getScrollY();
-   renderSessionMessages(session,Math.max(0,session.optJSONArray("messages").length()-40));
-   if(!follow.following())restoreScroll(y);
+   JSONArray messages=session.optJSONArray("messages");
+   int size=messages==null?0:messages.length();
+   if(sessionId.equals(visibleSession)&&visibleLatest&&visibleBranch.equals(session.optString("activeBranchId"))&&size==visibleEnd+1&&visibleEnd-visibleStart<50){
+    removeQueueRow();
+    JSONObject next=messages.optJSONObject(visibleEnd);
+    if(next!=null)renderSavedMessage(session,next);
+    visibleEnd=size;
+    updateQueueRow(session);
+   }else{
+    int y=conversationScroll.getScrollY();
+    renderSessionMessages(session,Math.max(0,size-40));
+    if(!follow.following())restoreScroll(y);
+   }
   }
   ReplyContext request=captureRequest(sessionId,activeImageTool);LinearLayout row=loadingRow();row.setTag(request);request.visibleRow=row;messageList.addView(row);activeReply=request;sending=true;updateSendButton();scrollBottom();
   JSONObject p=activeProvider();launchGeneration(request,p.optString("api"),p.optString("apiKey"),buildMessages(),session,payloads,text.isEmpty()?sent:text);
@@ -1094,7 +1101,7 @@ public class MainActivity extends AppCompatActivity {
   for(int i=0;i<messages.length();i++){JSONObject message=messages.optJSONObject(i);if(message==null||message.optBoolean("error",false))continue;JSONObject entry=history.optJSONObject(index++);JSONArray attachments=message.optJSONArray("attachments");if(entry==null||!message.optBoolean("user")||attachments==null)continue;
    try{JSONArray content=new JSONArray().put(new JSONObject().put("type","text").put("text",message.optString("text")));
     for(int j=0;j<Math.min(10,attachments.length());j++){if(isDestroyed()||Thread.currentThread().isInterrupted()||(request!=null&&request.cancel.isCancelled()))return;JSONObject attachment=attachments.optJSONObject(j);if(attachment==null)continue;Uri uri=Uri.parse(attachment.optString("uri"));if(!"content".equals(uri.getScheme()))continue;String mime=attachment.optString("mime");try{
-     String payload=AttachmentSnapshots.read(getApplicationContext(),attachment);if(payload==null||payload.isEmpty())payload=prepared.get(attachment.optString("uri"));if(payload==null)payload=AttachmentBatch.payload(getApplicationContext(),attachment);if(AttachmentBatch.isFailure(payload))throw new IOException(AttachmentBatch.failureMessage(payload));content.put(AttachmentBatch.part(getApplicationContext(),attachment,payload,request==null?ChatApiClient.RESPONSES:request.protocol));
+     String payload=AttachmentSnapshots.read(getApplicationContext(),attachment);if(payload==null||payload.isEmpty())payload=prepared.get(AttachmentBatch.attachmentKey(attachment));if(payload==null||payload.isEmpty())payload=prepared.get(attachment.optString("uri"));if(payload==null)payload=AttachmentBatch.payload(getApplicationContext(),attachment);if(AttachmentBatch.isFailure(payload))throw new IOException(AttachmentBatch.failureMessage(payload));content.put(AttachmentBatch.part(getApplicationContext(),attachment,payload,request==null?ChatApiClient.RESPONSES:request.protocol));
     }catch(Exception unavailable){content.put(new JSONObject().put("type","text").put("text","附件未发送：格式不支持或文件授权已失效，请重新选择。"));}}
     entry.put("content",content);
    }catch(JSONException ignored){}

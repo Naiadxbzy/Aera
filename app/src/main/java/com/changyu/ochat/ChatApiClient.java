@@ -269,6 +269,7 @@ public class ChatApiClient {
  JSONObject requestBody(String model,JSONArray messages,double t,int max,double top,String effort,String protocol,SearchOptions search)throws Exception{if(!search.error.isEmpty())throw new IllegalArgumentException(search.error);if(search.grounded())messages=SearchGrounding.withPolicy(messages);ModelCapabilities caps=new ModelCapabilities(model,protocol,configuredModel);if(NativeProtocols.nativeProtocol(protocol))return BuiltinTools.apply(NativeProtocols.body(model,messages,t,max,top,effort,protocol,caps),protocol,search);if(RESPONSES.equals(protocol)){JSONObject b=new JSONObject().put("model",model).put("input",responsesInput(messages)).put("max_output_tokens",max).put("store",false);if(caps.sampling)b.put("temperature",t).put("top_p",top);String instruction=messages.length()>0&&messages.optJSONObject(0)!=null&&"system".equals(messages.optJSONObject(0).optString("role"))?messages.optJSONObject(0).optString("content",""):"";if(!instruction.isEmpty()){b.put("instructions",instruction);b.getJSONArray("input").remove(0);}ReasoningRequest.responses(b,caps,effort);return BuiltinTools.apply(b,protocol,search);}JSONObject b=new JSONObject().put("model",model).put("messages",chatInput(messages,caps.preserveReasoning())).put(caps.outputTokenKey(),max);if(caps.sampling)b.put("temperature",t).put("top_p",top);ReasoningRequest.chat(b,caps,effort,max);return BuiltinTools.apply(b,protocol,search);}
  private JSONArray chatInput(JSONArray messages,boolean preserveReasoning)throws JSONException{
   JSONArray result=ReasoningRequest.chatMessages(messages,preserveReasoning);
+  Set<String> usedFilenames=new HashSet<>();
   for(int i=0;i<result.length();i++){
    JSONObject message=result.getJSONObject(i);JSONArray parts=message.optJSONArray("content");if(parts==null)continue;JSONArray content=new JSONArray();
    for(int j=0;j<parts.length();j++){
@@ -283,7 +284,9 @@ public class ChatApiClient {
      content.put(new JSONObject().put("type","image_url").put("image_url",image));
     }else if("file".equals(type)||"input_file".equals(type)){
      JSONObject file=NativeProtocols.fileData(part);
-     if(!"application/pdf".equals(NativeProtocols.embeddedMime(file.get("file_data"))))throw new IllegalArgumentException("Chat Completions 原文件输入仅支持 PDF，其他文件请使用 Responses 或提取文字");
+     String mime=NativeProtocols.embeddedMime(file.get("file_data"));
+     if(!"application/pdf".equals(mime))throw new IllegalArgumentException("Chat Completions 原文件输入仅支持 PDF，其他文件请使用 Responses 或提取文字");
+     file.put("filename",AttachmentBatch.uniqueFilename(file.optString("filename"),mime,usedFilenames));
      content.put(new JSONObject().put("type","file").put("file",file));
     }else throw new IllegalArgumentException("不支持的附件内容类型："+type);
    }
@@ -293,6 +296,7 @@ public class ChatApiClient {
  }
  private JSONArray responsesInput(JSONArray messages)throws Exception{
   JSONArray out=new JSONArray();
+  Set<String> usedFilenames=new HashSet<>();
   for(int i=0;i<messages.length();i++){
    JSONObject message=messages.optJSONObject(i);if(message==null)continue;String role=message.optString("role","user");JSONArray content=new JSONArray();Object value=message.opt("content");
    if(value instanceof JSONArray){
@@ -306,8 +310,9 @@ public class ChatApiClient {
       JSONObject converted=new JSONObject().put("type","input_image").put("image_url",url);
       String detail=image==null?part.optString("detail"):image.optString("detail");if(!detail.isEmpty())converted.put("detail",detail);content.put(converted);
      }else if("input_file".equals(type)||"file".equals(type)){
-      JSONObject file=NativeProtocols.fileData(part);NativeProtocols.embeddedMime(file.get("file_data"));
-      JSONObject converted=new JSONObject().put("type","input_file").put("file_data",file.get("file_data")).put("filename",file.getString("filename"));
+      JSONObject file=NativeProtocols.fileData(part);String mime=NativeProtocols.embeddedMime(file.get("file_data"));
+      String filename=AttachmentBatch.uniqueFilename(file.getString("filename"),mime,usedFilenames);
+      JSONObject converted=new JSONObject().put("type","input_file").put("file_data",file.get("file_data")).put("filename",filename);
       if(part.has("detail"))converted.put("detail",part.get("detail"));content.put(converted);
      }else if("text".equals(type)||"input_text".equals(type)||"output_text".equals(type))content.put(new JSONObject().put("type","assistant".equals(role)?"output_text":"input_text").put("text",part.optString("text",part.optString("value",""))));
      else throw new IllegalArgumentException("不支持的附件内容类型："+type);

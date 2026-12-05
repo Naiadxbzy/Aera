@@ -28,8 +28,9 @@ final class NativeProtocols {
  static JSONObject body(String model,JSONArray history,double temperature,int max,double top,String effort,String protocol,ModelCapabilities caps)throws Exception{
   boolean sampling=caps.sampling;
   boolean claude=ChatApiClient.ANTHROPIC.equals(protocol);JSONArray messages=new JSONArray();StringBuilder system=new StringBuilder();
+  Set<String> usedFilenames=new HashSet<>();
   for(int i=0;i<history.length();i++){JSONObject m=history.getJSONObject(i);String role=m.optString("role");if("system".equals(role)||"developer".equals(role)){system.append(m.optString("content")).append('\n');continue;}
-   JSONArray parts=parts(m.opt("content"),claude);messages.put(new JSONObject().put("role","assistant".equals(role)?(claude?"assistant":"model"):"user").put(claude?"content":"parts",parts));
+   JSONArray parts=parts(m.opt("content"),claude,usedFilenames);messages.put(new JSONObject().put("role","assistant".equals(role)?(claude?"assistant":"model"):"user").put(claude?"content":"parts",parts));
   }
   if(claude){JSONObject b=new JSONObject().put("model",model).put("messages",messages).put("max_tokens",max);if(system.length()>0)b.put("system",system.toString());if(sampling)b.put("temperature",Math.min(1,temperature)).put("top_p",top);
    ReasoningRequest.anthropic(b,caps,effort,max);return b;}
@@ -37,7 +38,7 @@ final class NativeProtocols {
   ReasoningRequest.gemini(config,caps,effort);
   JSONObject b=new JSONObject().put("contents",messages).put("generationConfig",config);if(system.length()>0)b.put("systemInstruction",new JSONObject().put("parts",new JSONArray().put(new JSONObject().put("text",system.toString()))));return b;
  }
- private static JSONArray parts(Object content,boolean claude)throws Exception{
+ private static JSONArray parts(Object content,boolean claude,Set<String> usedFilenames)throws Exception{
   JSONArray a=content instanceof JSONArray?(JSONArray)content:new JSONArray().put(new JSONObject().put("type","text").put("text",content==null?"":String.valueOf(content)));
   JSONArray out=new JSONArray();
   for(int i=0;i<a.length();i++){
@@ -57,7 +58,7 @@ final class NativeProtocols {
    Object base64=data instanceof FileAttachmentData?((FileAttachmentData)data).base64():((String)data).substring(((String)data).indexOf(',')+1);
    if(claude){
     JSONObject block=new JSONObject().put("type",image?"image":"document").put("source",new JSONObject().put("type","base64").put("media_type",mime).put("data",base64));
-    if(!image)block.put("title",name);out.put(block);
+    if(!image)block.put("title",AttachmentBatch.uniqueFilename(name,mime,usedFilenames));out.put(block);
    }else out.put(new JSONObject().put("inlineData",new JSONObject().put("mimeType",mime).put("data",base64)));
   }
   return out;

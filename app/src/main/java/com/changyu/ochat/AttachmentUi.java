@@ -77,7 +77,7 @@ final class AttachmentUi implements AutoCloseable {
   if(mime.startsWith("text/"))return "文本文档";return "文件";
  }
  private void load(Photo photo,JSONObject file,int size){
-  String key=file.optString("uri")+":"+size;photo.key=key;Bitmap known=cache.get(key);
+  String key=AttachmentBatch.attachmentKey(file)+":"+file.optString("payloadSnapshotFile")+":"+size;photo.key=key;Bitmap known=cache.get(key);
   if(known!=null){photo.picture(known);return;}
   WeakReference<Photo> target=new WeakReference<>(photo);Uri uri=Uri.parse(file.optString("uri"));
   photo.work=thumbnails.submit(()->{

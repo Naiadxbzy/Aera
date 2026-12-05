@@ -52,9 +52,11 @@ public class MediaGenerationService extends Service {
         Run(JSONObject job, JSONObject provider) {
             this.job = job;
             this.provider = provider;
+            JSONArray refs = job.optJSONArray("references");
             this.requestKey = new JSONArray().put(job.optString("sessionId")).put(job.optString("providerId"))
                     .put(job.optString("model")).put(job.optString("prompt")).put(job.optBoolean("video"))
-                    .put(job.optString("size")).put(job.optInt("seconds")).toString();
+                    .put(job.optString("size")).put(job.optInt("seconds"))
+                    .put(refs == null ? 0 : refs.length()).toString();
         }
     }
 
@@ -224,9 +226,10 @@ public class MediaGenerationService extends Service {
         try {
             if (run.cancellation.isCancelled()) throw new IOException("已停止");
             File target = store.temporaryFile(id);
+            java.util.List<MediaGenerationClient.ReferenceImage> references = store.loadReferences(id, job.optJSONArray("references"));
             String mime = MediaGenerationClient.generate(run.provider, job.getString("model"), job.getString("prompt"),
                     job.optBoolean("video"), job.optString("size"), job.optInt("seconds"), job.optString("remoteId"),
-                    target, run.cancellation, (remote, label) -> {
+                    target, references, run.cancellation, (remote, label) -> {
                         try {
                             boolean idChanged = remote != null && !remote.isEmpty() && !remote.equals(job.optString("remoteId"));
                             boolean statusChanged = label != null && !label.equals(job.optString("detail"));

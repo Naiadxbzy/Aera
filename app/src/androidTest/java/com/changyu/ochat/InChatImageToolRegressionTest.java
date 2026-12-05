@@ -132,6 +132,145 @@ public class InChatImageToolRegressionTest {
         }
     }
 
+    @Test public void aiModeAndDirectModeSendLosslessReferenceImageToEditsEndpoint() throws Exception {
+        try (RegressionPreferences state = new RegressionPreferences(); MockGateway gateway = new MockGateway()) {
+            JSONObject provider = new JSONObject()
+                    .put("id", "image-fixture")
+                    .put("name", "Image Fixture")
+                    .put("api", gateway.base())
+                    .put("apiKey", "fixture-secret")
+                    .put("protocol", ChatApiClient.CHAT_COMPLETIONS)
+                    .put("selectedModelId", "gpt-4o-mini")
+                    .put("models", new JSONArray().put(ModelStore.model("gpt-4o-mini")));
+            ModelStore.activate(state.prefs, new JSONArray().put(provider), provider);
+            state.prefs.edit()
+                    .putBoolean("webSearchEnabled", false)
+                    .putBoolean(BackgroundProtection.PREF, false)
+                    .putBoolean("askedGenerationNotifications", true)
+                    .commit();
+
+            java.io.File importDir = new java.io.File(state.context.getFilesDir(), "imported_attachments");
+            assertTrue(importDir.isDirectory() || importDir.mkdirs());
+            java.io.File refFile = java.io.File.createTempFile("ref-img-test-", ".png", importDir);
+            byte[] refPng = createReferencePngBytes();
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(refFile)) { out.write(refPng); }
+            android.net.Uri refUri = androidx.core.content.FileProvider.getUriForFile(
+                    state.context, state.context.getPackageName() + ".attachments", refFile);
+            JSONObject refDesc1 = AttachmentBatch.descriptor(state.context.getContentResolver(), refUri).put("displayName", "hero.png");
+            String payload1 = AttachmentBatch.payload(state.context, refDesc1);
+            JSONObject refDesc2 = AttachmentBatch.descriptor(state.context.getContentResolver(), refUri).put("displayName", "hero.png");
+            String payload2 = AttachmentBatch.payload(state.context, refDesc2);
+
+            MediaGenerationStore store = new MediaGenerationStore(state.context);
+            try (ActivityScenario<MainActivity> screen = ActivityScenario.launch(new Intent(state.context, MainActivity.class))) {
+                // 1. AI mode with reference image attached
+                screen.onActivity(activity -> {
+                    try {
+                        View root = activity.getWindow().getDecorView();
+                        assertTrue(described(root, "生成图片工具").performClick());
+                        injectPendingAttachment(activity, refDesc1, payload1);
+                        ((EditText) described(root, "消息输入框")).setText("把这张图改成雨夜赛博朋克风格");
+                        assertTrue(described(root, "发送消息").performClick());
+                    } catch (Exception e) { throw new AssertionError(e); }
+                });
+
+                awaitIdle();
+                SessionRepository.get(state.prefs).flush();
+
+                assertEquals("AI mode should call chat LLM once", 1, gateway.chatBodies.size());
+                assertFalse("AI mode must NOT corrupt FileAttachmentData into placeholder",
+                        gateway.chatBodies.get(0).contains("[本地附件数据]"));
+                String expectedB64 = android.util.Base64.encodeToString(refPng, android.util.Base64.NO_WRAP);
+                assertTrue("AI mode chat LLM should see real lossless reference image",
+                        gateway.chatBodies.get(0).contains("data:image/png;base64," + expectedB64));
+                assertEquals("Reference image generation must use /images/edits instead of /images/generations",
+                        0, gateway.imageBodies.size());
+                assertEquals(1, gateway.imageEditBodies.size());
+                assertTrue(gateway.imageEditContentTypes.get(0).startsWith("multipart/form-data"));
+                assertTrue("AI mode /images/edits must receive exact lossless PNG bytes",
+                        containsBytes(gateway.imageEditBodies.get(0), refPng));
+
+                String sessionId = state.prefs.getString("currentSessionId", "");
+                JSONObject session1 = MessageEdits.findSession(SessionRepository.get(state.prefs).read(), sessionId);
+                assertNotNull(session1);
+                JSONObject aiReply = session1.getJSONArray("messages").getJSONObject(session1.getJSONArray("messages").length() - 1);
+                JSONObject gen1 = aiReply.getJSONArray("generatedImages").getJSONObject(0);
+                assertEquals(1, gen1.getInt("referenceCount"));
+                String jobId1 = gen1.getString("jobId");
+                assertTrue(store.resultFile(jobId1).isFile());
+
+                // 2. Direct mode with reference image attached (skips chat LLM, still sends lossless reference image)
+                ImageToolConfig.save(state.prefs, ImageToolConfig.MODE_DIRECT, "image-fixture", "gpt-image-1", "1024x1024");
+                screen.onActivity(activity -> {
+                    try {
+                        View root = activity.getWindow().getDecorView();
+                        injectPendingAttachment(activity, refDesc2, payload2);
+                        ((EditText) described(root, "消息输入框")).setText("convert to watercolor painting");
+                        assertTrue(described(root, "发送消息").performClick());
+                    } catch (Exception e) { throw new AssertionError(e); }
+                });
+
+                awaitIdle();
+                SessionRepository.get(state.prefs).flush();
+
+                assertEquals("Direct mode must not call chat LLM", 1, gateway.chatBodies.size());
+                assertEquals(0, gateway.imageBodies.size());
+                assertEquals(2, gateway.imageEditBodies.size());
+                assertTrue("Direct mode /images/edits must receive exact lossless PNG bytes",
+                        containsBytes(gateway.imageEditBodies.get(1), refPng));
+
+                JSONObject session2 = MessageEdits.findSession(SessionRepository.get(state.prefs).read(), sessionId);
+                assertNotNull(session2);
+                JSONObject directReply = session2.getJSONArray("messages").getJSONObject(session2.getJSONArray("messages").length() - 1);
+                JSONObject gen2 = directReply.getJSONArray("generatedImages").getJSONObject(0);
+                assertEquals(1, gen2.getInt("referenceCount"));
+                String jobId2 = gen2.getString("jobId");
+                assertTrue(store.resultFile(jobId2).isFile());
+
+                store.delete(jobId1);
+                store.delete(jobId2);
+            } finally {
+                AttachmentSnapshots.discard(state.context, refDesc1);
+                AttachmentSnapshots.discard(state.context, refDesc2);
+                refFile.delete();
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void injectPendingAttachment(MainActivity activity, JSONObject descriptor, String payload) throws Exception {
+        java.lang.reflect.Field pendingField = MainActivity.class.getDeclaredField("pendingAttachments");
+        pendingField.setAccessible(true);
+        ((List<JSONObject>) pendingField.get(activity)).add(descriptor);
+        java.lang.reflect.Field preparedField = MainActivity.class.getDeclaredField("preparedAttachments");
+        preparedField.setAccessible(true);
+        ((java.util.Map<String, String>) preparedField.get(activity)).put(AttachmentBatch.attachmentKey(descriptor), payload);
+    }
+
+    private static byte[] createReferencePngBytes() {
+        android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(32, 24, android.graphics.Bitmap.Config.ARGB_8888);
+        try {
+            bmp.eraseColor(android.graphics.Color.rgb(42, 130, 210));
+            bmp.setPixel(7, 5, android.graphics.Color.rgb(255, 220, 10));
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            assertTrue(bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out));
+            return out.toByteArray();
+        } finally {
+            bmp.recycle();
+        }
+    }
+
+    private static boolean containsBytes(byte[] haystack, byte[] needle) {
+        outer:
+        for (int i = 0; i <= haystack.length - needle.length; i++) {
+            for (int j = 0; j < needle.length; j++) {
+                if (haystack[i + j] != needle[j]) continue outer;
+            }
+            return true;
+        }
+        return false;
+    }
+
     private static void awaitIdle() {
         long deadline = SystemClock.elapsedRealtime() + 15000;
         while (ChatGenerationService.activeCount() > 0 && SystemClock.elapsedRealtime() < deadline) {
@@ -156,6 +295,8 @@ public class InChatImageToolRegressionTest {
         final ServerSocket server;
         final List<String> chatBodies = new CopyOnWriteArrayList<>();
         final List<String> imageBodies = new CopyOnWriteArrayList<>();
+        final List<byte[]> imageEditBodies = new CopyOnWriteArrayList<>();
+        final List<String> imageEditContentTypes = new CopyOnWriteArrayList<>();
 
         MockGateway() throws Exception {
             server = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"));
@@ -185,9 +326,13 @@ public class InChatImageToolRegressionTest {
                     if (headers.isEmpty()) continue;
                     String requestLine = headers.split("\r\n")[0];
                     int contentLength = 0;
+                    String contentType = "";
                     for (String line : headers.split("\r\n")) {
-                        if (line.toLowerCase().startsWith("content-length:")) {
+                        String lower = line.toLowerCase(java.util.Locale.ROOT);
+                        if (lower.startsWith("content-length:")) {
                             contentLength = Integer.parseInt(line.substring(15).trim());
+                        } else if (lower.startsWith("content-type:")) {
+                            contentType = line.substring(13).trim();
                         }
                     }
                     byte[] bodyBytes = new byte[contentLength];
@@ -217,6 +362,16 @@ public class InChatImageToolRegressionTest {
                         socket.getOutputStream().flush();
                     } else if (requestLine.contains("/images/generations")) {
                         imageBodies.add(body);
+                        byte[] json = new JSONObject().put("data", new JSONArray().put(
+                                new JSONObject().put("b64_json", PNG_B64))).toString().getBytes(StandardCharsets.UTF_8);
+                        String resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                                + json.length + "\r\nConnection: close\r\n\r\n";
+                        socket.getOutputStream().write(resp.getBytes(StandardCharsets.US_ASCII));
+                        socket.getOutputStream().write(json);
+                        socket.getOutputStream().flush();
+                    } else if (requestLine.contains("/images/edits")) {
+                        imageEditBodies.add(bodyBytes);
+                        imageEditContentTypes.add(contentType);
                         byte[] json = new JSONObject().put("data", new JSONArray().put(
                                 new JSONObject().put("b64_json", PNG_B64))).toString().getBytes(StandardCharsets.UTF_8);
                         String resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "

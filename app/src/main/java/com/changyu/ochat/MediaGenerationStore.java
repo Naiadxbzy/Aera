@@ -116,6 +116,87 @@ final class MediaGenerationStore {
         synchronized (LOCK) { temporaryFile(id).delete(); }
     }
 
+    File referenceFile(String id, String fileName) throws IOException {
+        if (fileName == null || !fileName.matches("ref_[0-9]{1,2}\\.img")) {
+            throw new IOException("参考图标识无效");
+        }
+        return new File(directory(id), fileName);
+    }
+
+    org.json.JSONArray storeReferences(String id, List<JSONObject> descriptors, Context context) throws Exception {
+        org.json.JSONArray saved = new org.json.JSONArray();
+        if (descriptors == null || descriptors.isEmpty()) return saved;
+        File dir = directory(id);
+        synchronized (LOCK) {
+            if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("无法建立任务目录");
+        }
+        int limit = Math.min(AttachmentBatch.MAX_COUNT, descriptors.size());
+        for (int i = 0; i < limit; i++) {
+            JSONObject descriptor = descriptors.get(i);
+            if (descriptor == null) continue;
+            String fileName = "ref_" + saved.length() + ".img";
+            File target = referenceFile(id, fileName);
+            String payload = AttachmentSnapshots.read(context, descriptor);
+            if (payload == null) payload = AttachmentBatch.payload(context, descriptor);
+            if (!AttachmentSnapshots.isImagePayload(payload)) {
+                throw new IOException("参考图不是可识别的图片：" + descriptor.optString("displayName", "图片"));
+            }
+            FileAttachmentData source = AttachmentSnapshots.imageData(context, descriptor, payload);
+            source.validate();
+            copyFile(source.file, target);
+            saved.put(new JSONObject()
+                    .put("file", fileName)
+                    .put("mime", source.mime)
+                    .put("displayName", descriptor.optString("displayName", "reference_" + (saved.length() + 1))));
+        }
+        return saved;
+    }
+
+    org.json.JSONArray copyReferences(String sourceId, String targetId, org.json.JSONArray refs) throws IOException, JSONException {
+        org.json.JSONArray copied = new org.json.JSONArray();
+        if (refs == null || refs.length() == 0) return copied;
+        File dir = directory(targetId);
+        synchronized (LOCK) {
+            if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("无法建立任务目录");
+        }
+        for (int i = 0; i < refs.length(); i++) {
+            JSONObject item = refs.optJSONObject(i);
+            if (item == null) continue;
+            File source = referenceFile(sourceId, item.optString("file"));
+            if (!source.isFile()) throw new IOException("原任务的参考图已不存在，请重新选择参考图");
+            String fileName = "ref_" + copied.length() + ".img";
+            copyFile(source, referenceFile(targetId, fileName));
+            copied.put(new JSONObject()
+                    .put("file", fileName)
+                    .put("mime", item.optString("mime", "image/png"))
+                    .put("displayName", item.optString("displayName", "reference_" + (copied.length() + 1))));
+        }
+        return copied;
+    }
+
+    List<MediaGenerationClient.ReferenceImage> loadReferences(String id, org.json.JSONArray refs) throws IOException {
+        if (refs == null || refs.length() == 0) return Collections.emptyList();
+        List<MediaGenerationClient.ReferenceImage> out = new ArrayList<>();
+        for (int i = 0; i < refs.length(); i++) {
+            JSONObject item = refs.optJSONObject(i);
+            if (item == null) continue;
+            File file = referenceFile(id, item.optString("file"));
+            if (!file.isFile()) throw new IOException("参考图文件已缺失，请重新添加");
+            String mime = AttachmentBatch.resolveImageMime(file, item.optString("mime"), item.optString("displayName"));
+            if (!mime.startsWith("image/")) throw new IOException("参考图格式无效");
+            out.add(new MediaGenerationClient.ReferenceImage(file, mime, item.optString("displayName")));
+        }
+        return out;
+    }
+
+    private static void copyFile(File source, File target) throws IOException {
+        try (FileInputStream in = new FileInputStream(source); FileOutputStream out = new FileOutputStream(target)) {
+            byte[] buffer = new byte[16384];
+            int count;
+            while ((count = in.read(buffer)) != -1) out.write(buffer, 0, count);
+        }
+    }
+
     void delete(String id) throws IOException {
         synchronized (LOCK) {
             File dir = directory(id);

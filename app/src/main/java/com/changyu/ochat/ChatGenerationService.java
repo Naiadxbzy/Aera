@@ -36,7 +36,7 @@ public final class ChatGenerationService extends Service {
   String providerId="",responseId="";
   long responseAcceptedAt;
   String phaseStatus="正在准备上下文和附件…",networkNote="";Runnable pendingNetworkAction;long waitingSince,startedElapsed;
-  JSONObject configuredModel=new JSONObject(),usage=new JSONObject();String completionState="complete",finishReason="",searchNote="",searchStatus="";final JSONArray toolEvents=new JSONArray(),generatedImages=new JSONArray();final StringBuffer imagePlanRaw=new StringBuffer();ImageToolConfig imageTool;int contextTokens,omittedMessages;long startedAt;
+  JSONObject configuredModel=new JSONObject(),usage=new JSONObject();String completionState="complete",finishReason="",searchNote="",searchStatus="";final JSONArray toolEvents=new JSONArray(),generatedImages=new JSONArray();final StringBuffer imagePlanRaw=new StringBuffer();final List<MediaGenerationClient.ReferenceImage> referenceImages=new ArrayList<>();ImageToolConfig imageTool;int contextTokens,omittedMessages;long startedAt;
   Future<?> work;
   StreamingMarkdown.Updates renderUpdates;
   String lastCheckpointAnswer,lastCheckpointThought,lastCheckpointStatus,lastCheckpointResponse;
@@ -237,7 +237,7 @@ public final class ChatGenerationService extends Service {
  }
  private void prepare(Run run){
   run.work=worker.submit(()->{
-    try{if(!valid(run)||Thread.currentThread().isInterrupted())return;if(!new ModelCapabilities(run.modelId,run.protocol,run.configuredModel).preserveReasoning()||!ChatApiClient.CHAT_COMPLETIONS.equals(run.protocol))for(int i=0;i<run.history.length();i++)run.history.getJSONObject(i).remove("reasoning_content");int capacity=ModelCapabilities.positive(run.configuredModel,"contextLength",ContextBudget.DEFAULT_CONTEXT),output=Integer.parseInt(run.outputTokens);ContextBudget.Result initial=ContextBudget.trim(run.history,capacity,output);run.history=initial.messages;run.omittedMessages=initial.omitted;prepareAttachments(run);recognizeDocuments(run);DocumentOcr.scrub(run.history);run.history=DeepSeekDocumentInput.prepare(getApplicationContext(),run.base,run.modelId,run.protocol,run.history,run.pdfPages,()->valid(run),text->main.post(()->status(run,text)));ContextBudget.Result budget=ContextBudget.trim(run.history,capacity,output);run.history=budget.messages;run.contextTokens=budget.estimatedTokens;run.omittedMessages+=budget.omitted;main.post(()->{if(valid(run))search(run);});}
+    try{if(!valid(run)||Thread.currentThread().isInterrupted())return;if(!new ModelCapabilities(run.modelId,run.protocol,run.configuredModel).preserveReasoning()||!ChatApiClient.CHAT_COMPLETIONS.equals(run.protocol))for(int i=0;i<run.history.length();i++)run.history.getJSONObject(i).remove("reasoning_content");int capacity=ModelCapabilities.positive(run.configuredModel,"contextLength",ContextBudget.DEFAULT_CONTEXT),output=Integer.parseInt(run.outputTokens);ContextBudget.Result initial=ContextBudget.trim(run.history,capacity,output);run.history=initial.messages;run.omittedMessages=initial.omitted;prepareAttachments(run);if(run.imageTool!=null)prepareReferenceImages(run);recognizeDocuments(run);DocumentOcr.scrub(run.history);run.history=DeepSeekDocumentInput.prepare(getApplicationContext(),run.base,run.modelId,run.protocol,run.history,run.pdfPages,()->valid(run),text->main.post(()->status(run,text)));ContextBudget.Result budget=ContextBudget.trim(run.history,capacity,output);run.history=budget.messages;run.contextTokens=budget.estimatedTokens;run.omittedMessages+=budget.omitted;main.post(()->{if(valid(run))search(run);});}
     catch(Exception failure){if(valid(run))main.post(()->finish(run,networkFailure(run,ApiFailure.safe(ApiFailure.local(failure),run.key)),true,false));}
     finally{run.session=null;run.prepared=Collections.emptyMap();if(!valid(run))run.pdfPages.close();}
    });
@@ -346,7 +346,7 @@ public final class ChatGenerationService extends Service {
   if(!networkReady(run,()->chat(run)))return;
   try{
    boolean imageAiMode=run.imageTool!=null&&run.imageTool.isAiMode();
-   JSONArray messages=imageAiMode?ImageToolPrompt.prepareHistory(run.history,run.imageTool.model,run.imageTool.size):run.history;
+   JSONArray messages=imageAiMode?ImageToolPrompt.prepareHistory(run.history,run.imageTool.model,run.imageTool.size,run.referenceImages.size()):run.history;
    boolean sampling=new ModelCapabilities(run.modelId,run.protocol,run.configuredModel).sampling;double temperature=sampling?ModelStore.range(run.temperature,2):.7,top=sampling?ModelStore.range(run.topP,1):1;int max=Integer.parseInt(run.outputTokens);if(max<=0)throw new IllegalArgumentException();
    ContextBudget.Result budget=ContextBudget.trim(messages,ModelCapabilities.positive(run.configuredModel,"contextLength",ContextBudget.DEFAULT_CONTEXT),max);run.history=budget.messages;run.contextTokens=budget.estimatedTokens;run.omittedMessages+=budget.omitted;max=budget.outputTokens;
    if(new ModelCapabilities(run.modelId,run.protocol,run.configuredModel).needsBudget()&&!"default".equals(run.effort)&&!"none".equals(run.effort)&&max<=1024)throw new IllegalArgumentException("剩余上下文只能分配 "+max+" 个输出 token，此 Claude 模型开启思考至少需要 1025；请减少输入、增加模型上下文容量，或选择自动 / none");
@@ -493,14 +493,19 @@ public final class ChatGenerationService extends Service {
    String finalSize=!run.imageTool.size.isEmpty()?run.imageTool.size:ImageToolConfig.mapAspectRatioForProtocol(suggestedAspect,run.imageTool.protocol);
    JSONObject job=new JSONObject();
    try{
+    if(run.session!=null&&run.referenceImages.isEmpty())prepareReferenceImages(run);
+    int refCount=run.referenceImages.size();
+    String runningDetail=refCount>0?"正在附带 "+refCount+" 张参考图生成图片…":"正在生成图片";
+    if(refCount>0)main.post(()->status(run,runningDetail));
     job.put("id",jobId).put("sessionId",run.sessionId).put("createdAt",System.currentTimeMillis())
      .put("providerId",run.imageTool.providerId).put("providerName",imageProvider.optString("name",run.imageTool.providerName))
      .put("endpoint",MediaGenerationService.endpointIdentity(imageProvider))
      .put("model",run.imageTool.model).put("prompt",finalPrompt).put("video",false)
-     .put("size",finalSize).put("seconds",0).put("state","running").put("detail","正在生成图片");
+     .put("size",finalSize).put("seconds",0).put("referenceCount",refCount)
+     .put("state","running").put("detail",runningDetail);
     store.save(job);
     String mime=MediaGenerationClient.generate(imageProvider,run.imageTool.model,finalPrompt,false,finalSize,0,"",
-     store.temporaryFile(jobId),run.cancel,(remote,label)->{
+     store.temporaryFile(jobId),run.referenceImages,run.cancel,(remote,label)->{
       try{
        if(remote!=null&&!remote.isEmpty())job.put("remoteId",remote);
        if(label!=null&&!label.isEmpty()){
@@ -522,12 +527,14 @@ public final class ChatGenerationService extends Service {
      .put("providerId",run.imageTool.providerId)
      .put("providerName",imageProvider.optString("name",run.imageTool.providerName))
      .put("model",run.imageTool.model).put("size",finalSize);
+    if(refCount>0)imageRecord.put("referenceCount",refCount);
+    final String refSuffix=refCount>0?" · 含 "+refCount+" 张参考图":"";
     main.post(()->{
      if(!valid(run))return;
      run.generatedImages.put(imageRecord);
      try{
       run.toolEvents.put(new JSONObject().put("tool","generate_image").put("status","completed")
-       .put("input",run.imageTool.model+(finalSize.isEmpty()?"":" · "+finalSize)+"\n"+finalPrompt)
+       .put("input",run.imageTool.model+(finalSize.isEmpty()?"":" · "+finalSize)+refSuffix+"\n"+finalPrompt)
        .put("output","图片已生成（"+mime+"）"));
      }catch(JSONException ignored){}
      run.completionState="complete";
@@ -537,6 +544,8 @@ public final class ChatGenerationService extends Service {
     store.discardPartial(jobId);
     String imageKey=imageProvider.optString("apiKey");
     String detail=ApiFailure.safe(ApiFailure.local(failure),imageKey);
+    int refCount=run.referenceImages.size();
+    final String refSuffix=refCount>0?" · 含 "+refCount+" 张参考图":"";
     try{
      job.put("state",run.cancel.isCancelled()?"stopped":"failed").put("detail",detail.substring(0,Math.min(detail.length(),1000)));
      if(job.has("id"))store.save(job);
@@ -545,12 +554,15 @@ public final class ChatGenerationService extends Service {
      if(!valid(run))return;
      try{
       run.toolEvents.put(new JSONObject().put("tool","generate_image").put("status","failed")
-       .put("input",run.imageTool.model+(finalSize.isEmpty()?"":" · "+finalSize)+"\n"+finalPrompt)
+       .put("input",run.imageTool.model+(finalSize.isEmpty()?"":" · "+finalSize)+refSuffix+"\n"+finalPrompt)
        .put("output",detail));
      }catch(JSONException ignored){}
      if(run.cancel.isCancelled())finish(run,"",false,true);
      else finish(run,networkFailure(run,"图片生成失败："+detail),true,false);
     });
+   }finally{
+    run.session=null;run.prepared=Collections.emptyMap();
+    if(!valid(run))run.pdfPages.close();
    }
   });
  }
@@ -755,7 +767,9 @@ public final class ChatGenerationService extends Service {
    for(int j=0;j<Math.min(10,attachments.length());j++){
     if(!valid(run)||Thread.currentThread().isInterrupted())return;
     JSONObject attachment=attachments.optJSONObject(j);if(attachment==null)continue;
-    try{attachment=SessionRepository.detached(attachment);String uri=attachment.optString("uri"),payload=i==latestUser?run.prepared.get(uri):null;
+    try{attachment=SessionRepository.detached(attachment);String uri=attachment.optString("uri"),key=AttachmentBatch.attachmentKey(attachment);
+     String payload=i==latestUser?run.prepared.get(key):null;
+     if(payload==null&&i==latestUser)payload=run.prepared.get(uri);
      if(payload==null)payload=AttachmentSnapshots.read(this,attachment);
      if(payload==null){if(!"content".equals(Uri.parse(uri).getScheme()))throw new java.io.IOException("附件地址不可读取");payload=AttachmentBatch.payload(getApplicationContext(),attachment);}
      if(AttachmentBatch.isFailure(payload))throw new java.io.IOException(AttachmentBatch.failureMessage(payload));
@@ -766,6 +780,55 @@ public final class ChatGenerationService extends Service {
      if(!AttachmentSnapshots.isFilePayload(payload))retainedChars+=payload.length();
     }catch(Exception unavailable){if(!valid(run)||Thread.currentThread().isInterrupted())return;String reason="附件 "+attachment.optString("displayName","文件")+" 未发送："+ApiFailure.local(unavailable);if(i==latestUser)throw new java.io.IOException(reason);content.put(new JSONObject().put("type","text").put("text",reason));}
    }entry.put("content",content).put("_ocrCache",message.optJSONArray("documentOcr"));
+  }
+ }
+ private void prepareReferenceImages(Run run)throws Exception{
+  JSONArray messages=run.session==null?null:run.session.optJSONArray("messages");
+  if(messages==null)return;
+  JSONObject latest=null;
+  for(int i=messages.length()-1;i>=0;i--){
+   JSONObject m=messages.optJSONObject(i);
+   if(m!=null&&m.optBoolean("user")&&!m.optBoolean("error")){latest=m;break;}
+  }
+  JSONArray attachments=latest==null?null:latest.optJSONArray("attachments");
+  if(attachments==null||attachments.length()==0)return;
+  for(int j=0;j<Math.min(AttachmentBatch.MAX_COUNT,attachments.length());j++){
+   if(!valid(run)||Thread.currentThread().isInterrupted())return;
+   JSONObject raw=attachments.optJSONObject(j);
+   if(raw==null)continue;
+   JSONObject attachment=SessionRepository.detached(raw);
+   String name=attachment.optString("displayName","图片");
+   String uri=attachment.optString("uri"),key=AttachmentBatch.attachmentKey(attachment);
+   boolean expectsImage=AttachmentUi.isImage(attachment);
+   try{
+    String payload=run.prepared.get(key);
+    if(payload==null)payload=run.prepared.get(uri);
+    if(payload==null)payload=AttachmentSnapshots.read(this,attachment);
+    if(payload==null){
+     if(!"content".equals(Uri.parse(uri).getScheme())){
+      if(expectsImage)throw new java.io.IOException("附件地址不可读取");
+      continue;
+     }
+     payload=AttachmentBatch.payload(getApplicationContext(),attachment);
+    }
+    if(AttachmentBatch.isFailure(payload)){
+     if(expectsImage)throw new java.io.IOException(AttachmentBatch.failureMessage(payload));
+     continue;
+    }
+    if(AttachmentSnapshots.isImagePayload(payload)){
+     FileAttachmentData data=AttachmentSnapshots.imageData(getApplicationContext(),attachment,payload);
+     run.referenceImages.add(new MediaGenerationClient.ReferenceImage(data,name));
+    }else if(payload.startsWith("data:image/")&&!payload.startsWith("data:image/svg+xml")){
+     String mime=NativeProtocols.embeddedMime(payload);
+     byte[] decoded=android.util.Base64.decode(payload.substring(payload.indexOf(',')+1),android.util.Base64.DEFAULT);
+     java.io.File temp=run.pdfPages.create(getApplicationContext(),".img");
+     try(java.io.FileOutputStream out=new java.io.FileOutputStream(temp)){out.write(decoded);}
+     run.referenceImages.add(new MediaGenerationClient.ReferenceImage(new FileAttachmentData(temp,mime,false),name));
+    }
+   }catch(Exception unavailable){
+    if(!valid(run)||Thread.currentThread().isInterrupted())return;
+    if(expectsImage)throw new java.io.IOException("参考图 "+name+" 无法读取："+ApiFailure.local(unavailable),unavailable);
+   }
   }
  }
  private void recognizeDocuments(Run run)throws Exception{

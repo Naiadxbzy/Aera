@@ -22,7 +22,32 @@ final class AttachmentBatch {
   String mime=resolver.getType(uri),name="附件";if(mime==null)mime="application/octet-stream";
   try(android.database.Cursor c=resolver.query(uri,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){if(c!=null&&c.moveToFirst()){int i=c.getColumnIndex(OpenableColumns.DISPLAY_NAME);if(i>=0&&!c.isNull(i))name=c.getString(i);}}catch(Exception ignored){}
   mime=normalizedMime(mime,name);
-  return new JSONObject().put("uri",uri.toString()).put("mime",mime).put("displayName",name).put("type",mime.startsWith("image/")?"image":mime.startsWith("text/")||mime.contains("csv")?"text":"document");
+  return new JSONObject().put("id",UUID.randomUUID().toString()).put("uri",uri.toString()).put("mime",mime).put("displayName",name).put("type",mime.startsWith("image/")?"image":mime.startsWith("text/")||mime.contains("csv")?"text":"document");
+ }
+ static String attachmentKey(JSONObject descriptor){
+  if(descriptor==null)return "";
+  String id=descriptor.optString("id");
+  return id.isEmpty()?descriptor.optString("uri"):id;
+ }
+ static String ensureKey(JSONObject descriptor)throws JSONException{
+  String id=descriptor.optString("id");
+  if(id.isEmpty()){id=UUID.randomUUID().toString();descriptor.put("id",id);}
+  return id;
+ }
+ static String uniqueFilename(String filename,String mime,Set<String> used){
+  String name=filename==null?"":filename.trim();
+  boolean pdf="application/pdf".equalsIgnoreCase(mime);
+  if(name.isEmpty())name=pdf?"attachment.pdf":"attachment";
+  else if(pdf&&!name.toLowerCase(Locale.ROOT).endsWith(".pdf"))name+=".pdf";
+  if(used==null)return name;
+  if(used.add(name.toLowerCase(Locale.ROOT)))return name;
+  int dot=name.lastIndexOf('.');
+  String stem=dot>0?name.substring(0,dot):name;
+  String ext=dot>0?name.substring(dot):"";
+  for(int i=2;;i++){
+   String candidate=stem+" ("+i+")"+ext;
+   if(used.add(candidate.toLowerCase(Locale.ROOT)))return candidate;
+  }
  }
  static Bitmap decode(ContentResolver resolver,Uri uri,int max)throws IOException{
   BitmapFactory.Options o=new BitmapFactory.Options();o.inJustDecodeBounds=true;

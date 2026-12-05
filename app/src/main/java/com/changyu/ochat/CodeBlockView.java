@@ -82,7 +82,15 @@ final class CodeBlockView extends LinearLayout {
   updateHeight();
  }
  private int horizontalRange(){return Math.max(0,code.getWidth()-horizontal.getWidth());}
- private void syncHorizontalBar(){int range=horizontalRange();horizontalBar.setVisibility(!expanded&&range>0?VISIBLE:INVISIBLE);horizontalBar.setProgress(range==0?0:Math.round(1000f*horizontal.getScrollX()/range));footer.setVisibility(expanded||lineCount>8||range>0?VISIBLE:GONE);}
+ private void syncHorizontalBar(){
+  int range=horizontalRange();
+  int barVisibility=!expanded&&range>0?VISIBLE:INVISIBLE;
+  if(horizontalBar.getVisibility()!=barVisibility)horizontalBar.setVisibility(barVisibility);
+  int progress=range==0?0:Math.round(1000f*horizontal.getScrollX()/range);
+  if(horizontalBar.getProgress()!=progress)horizontalBar.setProgress(progress);
+  int footerVisibility=expanded||lineCount>8||range>0?VISIBLE:GONE;
+  if(footer.getVisibility()!=footerVisibility)footer.setVisibility(footerVisibility);
+ }
  private void updateHeight(){
   int height=Math.min(dp(220),Math.max(dp(60),lineCount*code.getLineHeight()+dp(32)));
   LayoutParams params=(LayoutParams)holder.getLayoutParams();int desired=expanded?-2:height;if(params.height!=desired){params.height=desired;holder.setLayoutParams(params);}

@@ -1,14 +1,17 @@
 package com.changyu.ochat;
 
+import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.text.InputFilter;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.*;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
@@ -23,20 +26,22 @@ import java.util.concurrent.Executors;
 
 public class MediaStudioActivity extends AppCompatActivity {
     static final String TITLE = "图片与视频";
-    private static final int SAVE = 301;
+    private static final int SAVE = 301, PICK_REF = 302;
     private ThemePalette palette;
     private SharedPreferences prefs;
     private MediaGenerationStore store;
+    private AttachmentUi attachmentUi;
     private final List<JSONObject> providers = new ArrayList<>();
+    private final List<JSONObject> referenceImages = new ArrayList<>();
     private final ExecutorService files = Executors.newSingleThreadExecutor();
     private final Runnable refresh = this::refreshHistory;
     private String sessionId, providerId, exportId = "", preferredProvider = "";
-    private boolean video, allSessions, refreshing, pendingRefresh, started;
+    private boolean video, allSessions, refreshing, pendingRefresh, started, loadingReferences;
     private EditText prompt;
     private AutoCompleteTextView model;
-    private Button typeChoice, providerChoice, sizeChoice, durationChoice, submit;
+    private Button typeChoice, providerChoice, sizeChoice, durationChoice, addReference, submit;
     private TextView lengthLabel, historyTitle;
-    private LinearLayout history;
+    private LinearLayout referenceSection, referencePreview, history;
     private String size = "";
     private int seconds;
     private int shownCount = 20;
@@ -62,6 +67,16 @@ public class MediaStudioActivity extends AppCompatActivity {
             allSessions = saved.getBoolean("all");
             exportId = saved.getString("exportId", "");
             submitAgainAt = saved.getLong("submitAgainAt");
+            String savedRefs = saved.getString("referenceImages", "");
+            if (!savedRefs.isEmpty()) {
+                try {
+                    JSONArray restored = new JSONArray(savedRefs);
+                    for (int i = 0; i < Math.min(AttachmentBatch.MAX_COUNT, restored.length()); i++) {
+                        JSONObject item = restored.optJSONObject(i);
+                        if (item != null) referenceImages.add(item);
+                    }
+                } catch (Exception ignored) {}
+            }
         }
         LinearLayout root = column();
         root.setBackgroundColor(palette.page);
@@ -96,6 +111,16 @@ public class MediaStudioActivity extends AppCompatActivity {
         lengthLabel = label(body, "时长");
         durationChoice = button("", v -> chooseDuration());
         body.addView(durationChoice);
+        referenceSection = column();
+        LinearLayout refHeader = row();
+        refHeader.addView(UiStyle.text(this, "参考图（可选）", 14, palette.ink, true), new LinearLayout.LayoutParams(0, -2, 1));
+        addReference = button("添加参考图", v -> openReferencePicker());
+        addReference.setContentDescription("添加参考图");
+        refHeader.addView(addReference);
+        referenceSection.addView(refHeader, spaced());
+        referencePreview = column();
+        referenceSection.addView(referencePreview);
+        body.addView(referenceSection);
         label(body, "提示词");
         prompt = new EditText(this);
         prompt.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
@@ -136,7 +161,106 @@ public class MediaStudioActivity extends AppCompatActivity {
             size = saved.getString("size", "");
             seconds = saved.getInt("seconds");
         }
+        renderReferencePreview();
         renderOptions();
+    }
+
+    private AttachmentUi attachmentUi() {
+        if (attachmentUi == null) attachmentUi = new AttachmentUi(this);
+        return attachmentUi;
+    }
+
+    private boolean supportsReferences() {
+        return !video || gemini();
+    }
+
+    private void openReferencePicker() {
+        if (referenceImages.size() >= AttachmentBatch.MAX_COUNT) {
+            toast("最多添加 " + AttachmentBatch.MAX_COUNT + " 张参考图");
+            return;
+        }
+        Intent pick;
+        if (Build.VERSION.SDK_INT >= 33) {
+            pick = new Intent(android.provider.MediaStore.ACTION_PICK_IMAGES).setType("image/*");
+            pick.putExtra(android.provider.MediaStore.EXTRA_PICK_IMAGES_MAX,
+                    Math.min(AttachmentBatch.MAX_COUNT - referenceImages.size(), android.provider.MediaStore.getPickImagesMaxLimit()));
+        } else {
+            pick = AttachmentSelection.documents(true);
+        }
+        try {
+            startActivityForResult(pick, PICK_REF);
+        } catch (ActivityNotFoundException missing) {
+            try { startActivityForResult(AttachmentSelection.documents(true), PICK_REF); }
+            catch (ActivityNotFoundException none) { toast("没有可用的图片选择器"); }
+        }
+    }
+
+    private void importReferenceImages(List<Uri> uris, int flags) {
+        if (uris.isEmpty()) return;
+        loadingReferences = true;
+        renderOptions();
+        renderReferencePreview();
+        Context app = getApplicationContext();
+        files.execute(() -> {
+            List<JSONObject> imported = new ArrayList<>();
+            List<String> errors = new ArrayList<>();
+            for (Uri uri : uris) {
+                try {
+                    JSONObject descriptor = AttachmentSelection.retain(app, uri, flags);
+                    String payload = AttachmentBatch.payload(app, descriptor);
+                    if (!AttachmentSnapshots.isImagePayload(payload)) {
+                        AttachmentSelection.discard(app, descriptor);
+                        errors.add("仅支持添加图片作为参考图：" + descriptor.optString("displayName", "文件"));
+                        continue;
+                    }
+                    imported.add(descriptor);
+                } catch (Exception failure) {
+                    errors.add(ApiFailure.local(failure));
+                }
+            }
+            runOnUiThread(() -> {
+                loadingReferences = false;
+                if (isDestroyed()) {
+                    for (JSONObject item : imported) AttachmentSelection.discard(app, item);
+                    return;
+                }
+                for (JSONObject item : imported) {
+                    if (referenceImages.size() < AttachmentBatch.MAX_COUNT) referenceImages.add(item);
+                    else AttachmentSelection.discard(app, item);
+                }
+                renderReferencePreview();
+                renderOptions();
+                if (!errors.isEmpty()) toast(android.text.TextUtils.join("；", errors));
+            });
+        });
+    }
+
+    private void renderReferencePreview() {
+        if (referencePreview == null) return;
+        referencePreview.removeAllViews();
+        if (referenceImages.isEmpty()) return;
+        HorizontalScrollView scroll = new HorizontalScrollView(this);
+        scroll.setTag("studio-reference-tray");
+        scroll.setHorizontalScrollBarEnabled(false);
+        scroll.setClipToPadding(false);
+        scroll.setPadding(0, dp(6), 0, dp(4));
+        LinearLayout items = new LinearLayout(this);
+        items.setGravity(Gravity.CENTER_VERTICAL);
+        scroll.addView(items, new ViewGroup.LayoutParams(-2, dp(96)));
+        for (JSONObject descriptor : referenceImages) {
+            View item = attachmentUi().pending(descriptor, loadingReferences,
+                    () -> attachmentUi().preview(descriptor),
+                    () -> {
+                        referenceImages.remove(descriptor);
+                        AttachmentSelection.discard(getApplicationContext(), descriptor);
+                        renderReferencePreview();
+                        renderOptions();
+                    });
+            LinearLayout.LayoutParams params = (LinearLayout.LayoutParams) item.getLayoutParams();
+            params.rightMargin = dp(8);
+            items.addView(item, params);
+        }
+        referencePreview.addView(scroll, new LinearLayout.LayoutParams(-1, dp(106)));
     }
 
     private void loadProviders() {
@@ -228,33 +352,80 @@ public class MediaStudioActivity extends AppCompatActivity {
         durationChoice.setVisibility(video ? View.VISIBLE : View.GONE);
         lengthLabel.setVisibility(video ? View.VISIBLE : View.GONE);
         durationChoice.setText(seconds==0 ? "模型默认" : seconds+" 秒");
+        referenceSection.setVisibility(supportsReferences() ? View.VISIBLE : View.GONE);
+        addReference.setText(referenceImages.isEmpty() ? "添加参考图" : "添加参考图（" + referenceImages.size() + "）");
+        addReference.setEnabled(!loadingReferences && referenceImages.size() < AttachmentBatch.MAX_COUNT);
         submit.setText(video ? "生成视频" : "生成图片");
         long wait = submitAgainAt - android.os.SystemClock.uptimeMillis();
-        submit.setEnabled(p != null && wait <= 0);
+        submit.setEnabled(p != null && !loadingReferences && wait <= 0);
         if (wait > 0) submit.postDelayed(() -> {
-            if (!isDestroyed() && android.os.SystemClock.uptimeMillis() >= submitAgainAt) submit.setEnabled(selected() != null);
+            if (!isDestroyed() && android.os.SystemClock.uptimeMillis() >= submitAgainAt) submit.setEnabled(selected() != null && !loadingReferences);
         }, wait);
     }
 
     private void generate() {
-        if (android.os.SystemClock.uptimeMillis() < submitAgainAt) return;
+        if (android.os.SystemClock.uptimeMillis() < submitAgainAt || loadingReferences) return;
         String text=prompt.getText().toString().trim(), modelId=model.getText().toString().trim();
         if (modelId.isEmpty()) {model.setError("请输入模型 ID");model.requestFocus();return;}
         if (text.isEmpty()) {prompt.setError("请输入提示词");prompt.requestFocus();return;}
         JSONObject provider=selected();
         if (provider==null) return;
-        try {
-            JSONObject job=new JSONObject().put("id", MediaGenerationStore.newId()).put("sessionId",sessionId)
-                    .put("createdAt",System.currentTimeMillis()).put("providerId",providerId)
-                    .put("providerName",provider.optString("name")).put("endpoint",MediaGenerationService.endpointIdentity(provider))
-                    .put("model",modelId).put("prompt",text).put("video",video).put("size",size)
-                    .put("seconds",video?seconds:0);
-            MediaGenerationService.start(this,job);
-            submitAgainAt = android.os.SystemClock.uptimeMillis() + 1000;
-            renderOptions();
-            prefs.edit().putString(lastModelKey(),modelId).apply();
-            toast("已提交生成任务");
-        } catch (Exception failure) {toast(ApiFailure.local(failure));}
+        boolean attachRefs = supportsReferences() && !referenceImages.isEmpty();
+        if (!attachRefs) {
+            try {
+                JSONObject job=new JSONObject().put("id", MediaGenerationStore.newId()).put("sessionId",sessionId)
+                        .put("createdAt",System.currentTimeMillis()).put("providerId",providerId)
+                        .put("providerName",provider.optString("name")).put("endpoint",MediaGenerationService.endpointIdentity(provider))
+                        .put("model",modelId).put("prompt",text).put("video",video).put("size",size)
+                        .put("seconds",video?seconds:0);
+                MediaGenerationService.start(this,job);
+                submitAgainAt = android.os.SystemClock.uptimeMillis() + 1000;
+                renderOptions();
+                prefs.edit().putString(lastModelKey(),modelId).apply();
+                toast("已提交生成任务");
+            } catch (Exception failure) {toast(ApiFailure.local(failure));}
+            return;
+        }
+        List<JSONObject> snapshot = new ArrayList<>(referenceImages);
+        String jobId = MediaGenerationStore.newId();
+        String chosenProviderId = providerId, chosenSize = size;
+        boolean chosenVideo = video;
+        int chosenSeconds = video ? seconds : 0;
+        String modelPrefKey = lastModelKey();
+        loadingReferences = true;
+        renderOptions();
+        Context app = getApplicationContext();
+        files.execute(() -> {
+            try {
+                JSONArray storedRefs = store.storeReferences(jobId, snapshot, app);
+                JSONObject job = new JSONObject().put("id", jobId).put("sessionId", sessionId)
+                        .put("createdAt", System.currentTimeMillis()).put("providerId", chosenProviderId)
+                        .put("providerName", provider.optString("name")).put("endpoint", MediaGenerationService.endpointIdentity(provider))
+                        .put("model", modelId).put("prompt", text).put("video", chosenVideo).put("size", chosenSize)
+                        .put("seconds", chosenSeconds).put("references", storedRefs);
+                runOnUiThread(() -> {
+                    loadingReferences = false;
+                    if (isDestroyed()) { files.execute(() -> { try { store.delete(jobId); } catch (Exception ignored) {} }); return; }
+                    try {
+                        MediaGenerationService.start(this, job);
+                        submitAgainAt = android.os.SystemClock.uptimeMillis() + 1000;
+                        renderOptions();
+                        prefs.edit().putString(modelPrefKey, modelId).apply();
+                        toast("已提交生成任务");
+                    } catch (Exception failure) {
+                        files.execute(() -> { try { store.delete(jobId); } catch (Exception ignored) {} });
+                        renderOptions();
+                        toast(ApiFailure.local(failure));
+                    }
+                });
+            } catch (Exception failure) {
+                try { store.delete(jobId); } catch (Exception ignored) {}
+                runOnUiThread(() -> {
+                    loadingReferences = false;
+                    if (!isDestroyed()) { renderOptions(); toast(ApiFailure.local(failure)); }
+                });
+            }
+        });
     }
 
     @Override protected void onStart() {
@@ -268,7 +439,15 @@ public class MediaStudioActivity extends AppCompatActivity {
         refreshHistory();
     }
     @Override protected void onStop() {started=false; MediaGenerationService.unlisten(refresh);super.onStop();}
-    @Override protected void onDestroy() {files.shutdown();super.onDestroy();}
+    @Override protected void onDestroy() {
+        if (attachmentUi != null) { attachmentUi.close(); attachmentUi = null; }
+        if (isFinishing() && !isChangingConfigurations()) {
+            for (JSONObject item : referenceImages) AttachmentSelection.discard(getApplicationContext(), item);
+            referenceImages.clear();
+        }
+        files.shutdown();
+        super.onDestroy();
+    }
     @Override protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         if (prompt==null) return;
@@ -278,6 +457,11 @@ public class MediaStudioActivity extends AppCompatActivity {
         out.putBoolean("video",video);out.putString("size",size);out.putInt("seconds",seconds);
         out.putBoolean("all",allSessions);out.putString("exportId",exportId);
         out.putLong("submitAgainAt", submitAgainAt);
+        if (!referenceImages.isEmpty()) {
+            JSONArray array = new JSONArray();
+            for (JSONObject item : referenceImages) array.put(item);
+            out.putString("referenceImages", array.toString());
+        }
     }
 
     private void refreshHistory() {
@@ -311,7 +495,10 @@ public class MediaStudioActivity extends AppCompatActivity {
             card.setPadding(dp(14),dp(10),dp(14),dp(10));
             card.setBackground(UiStyle.surface(this,palette.surface,16,true));
             String type=job.optBoolean("video")?"视频":"图片";
-            card.addView(UiStyle.text(this,type+" · "+job.optString("model"),15,palette.ink,true));
+            JSONArray refs = job.optJSONArray("references");
+            int refCount = refs != null ? refs.length() : job.optInt("referenceCount", 0);
+            String refNote = refCount > 0 ? " · 含 " + refCount + " 张参考图" : "";
+            card.addView(UiStyle.text(this,type+" · "+job.optString("model")+refNote,15,palette.ink,true));
             TextView description=UiStyle.text(this,job.optString("prompt"),15,palette.ink,false);
             description.setMaxLines(3);
             description.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -344,12 +531,37 @@ public class MediaStudioActivity extends AppCompatActivity {
     private void regenerate(JSONObject job) {
         new AlertDialog.Builder(this).setTitle("重新生成").setMessage("使用原提示词和模型提交新任务，供应商可能再次计费。")
                 .setNegativeButton("取消",null).setPositiveButton("生成",(d,w)->{
-                    try {
-                        JSONObject copy=new JSONObject(job.toString());
-                        copy.remove("remoteId");copy.remove("mime");
-                        copy.put("id",MediaGenerationStore.newId()).put("createdAt",System.currentTimeMillis());
-                        MediaGenerationService.start(this,copy);
-                    } catch(Exception e){toast(ApiFailure.local(e));}
+                    JSONArray refs = job.optJSONArray("references");
+                    if (refs == null || refs.length() == 0) {
+                        try {
+                            JSONObject copy=new JSONObject(job.toString());
+                            copy.remove("remoteId");copy.remove("mime");
+                            copy.put("id",MediaGenerationStore.newId()).put("createdAt",System.currentTimeMillis());
+                            MediaGenerationService.start(this,copy);
+                        } catch(Exception e){toast(ApiFailure.local(e));}
+                        return;
+                    }
+                    String sourceId = job.optString("id");
+                    String newId = MediaGenerationStore.newId();
+                    files.execute(() -> {
+                        try {
+                            JSONObject copy = new JSONObject(job.toString());
+                            copy.remove("remoteId"); copy.remove("mime");
+                            copy.put("id", newId).put("createdAt", System.currentTimeMillis());
+                            copy.put("references", store.copyReferences(sourceId, newId, refs));
+                            runOnUiThread(() -> {
+                                if (isDestroyed()) { files.execute(() -> { try { store.delete(newId); } catch (Exception ignored) {} }); return; }
+                                try { MediaGenerationService.start(this, copy); }
+                                catch (Exception e) {
+                                    files.execute(() -> { try { store.delete(newId); } catch (Exception ignored) {} });
+                                    toast(ApiFailure.local(e));
+                                }
+                            });
+                        } catch (Exception e) {
+                            try { store.delete(newId); } catch (Exception ignored) {}
+                            runOnUiThread(() -> { if (!isDestroyed()) toast(ApiFailure.local(e)); });
+                        }
+                    });
                 }).show();
     }
     private void delete(JSONObject job) {
@@ -368,6 +580,17 @@ public class MediaStudioActivity extends AppCompatActivity {
     }
     @Override protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data);
+        if (request==PICK_REF) {
+            if (result!=RESULT_OK||data==null) return;
+            List<Uri> selected = AttachmentBatch.collect(data);
+            int remaining = AttachmentBatch.MAX_COUNT - referenceImages.size();
+            if (selected.size() > remaining) {
+                toast("最多添加 " + AttachmentBatch.MAX_COUNT + " 张参考图");
+                selected = new ArrayList<>(selected.subList(0, Math.max(0, remaining)));
+            }
+            importReferenceImages(selected, data.getFlags());
+            return;
+        }
         if (request!=SAVE) return;
         String id=exportId;
         exportId="";

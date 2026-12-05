@@ -110,4 +110,51 @@ public class GeminiMediaClientTest {
         assertEquals("files/name-2",GeminiMediaClient.fileName(base + "/v1beta","files/name-2"));
         assertEquals(base + "/v1beta",GeminiMediaClient.apiRoot(base + "/v1beta/models/example:generateContent?alt=sse"));
     }
+
+    @Test public void imageRequestWithReferencesStreamsLosslessInputContentBlocks() throws Exception {
+        byte[] ref1Bytes = new byte[PNG.length + 7];
+        System.arraycopy(PNG, 0, ref1Bytes, 0, PNG.length);
+        System.arraycopy("GEM_PNG".getBytes(StandardCharsets.US_ASCII), 0, ref1Bytes, PNG.length, 7);
+        byte[] ref2Bytes = new byte[]{(byte) 0xff, (byte) 0xd8, (byte) 0xff, (byte) 0xe0, 'G', 'E', 'M', 'J', 'P', 'G', (byte) 0xff, (byte) 0xd9};
+        File ref1File = new File(folder.getRoot(), "ref1.img");
+        File ref2File = new File(folder.getRoot(), "ref2.img");
+        Files.write(ref1File.toPath(), ref1Bytes);
+        Files.write(ref2File.toPath(), ref2Bytes);
+
+        byte[] response = reply(new JSONObject().put("type", "image").put("mime_type", "image/png")
+                .put("uri", JSONObject.NULL).put("data", Base64.getEncoder().encodeToString(PNG)))
+                .put("error", JSONObject.NULL).toString().getBytes(StandardCharsets.UTF_8);
+        AtomicReference<String> body = new AtomicReference<>(), apiKey = new AtomicReference<>();
+        server.createContext("/v1beta/interactions", exchange -> {
+            body.set(new String(exchange.body, StandardCharsets.UTF_8));
+            apiKey.set(exchange.headers.get("x-goog-api-key"));
+            send(exchange, response);
+        });
+        List<MediaGenerationClient.ReferenceImage> refs = Arrays.asList(
+                new MediaGenerationClient.ReferenceImage(ref1File, "image/png", "first.png"),
+                new MediaGenerationClient.ReferenceImage(ref2File, "image/jpeg", "second.jpg"));
+        String mime = GeminiMediaClient.run(http, base, "gemini-3.1-flash-image", "融合两张图的风格",
+                false, "16:9", 0, "", out, refs, (id, label) -> {});
+        assertEquals("image/png", mime);
+        assertArrayEquals(PNG, Files.readAllBytes(out.toPath()));
+        assertEquals("fixture-key", apiKey.get());
+
+        JSONObject request = new JSONObject(body.get());
+        JSONArray input = request.getJSONArray("input");
+        assertEquals(3, input.length());
+        JSONObject img0 = input.getJSONObject(0);
+        assertEquals("image", img0.getString("type"));
+        assertEquals("image/png", img0.getString("mime_type"));
+        assertArrayEquals(ref1Bytes, Base64.getDecoder().decode(img0.getString("data")));
+
+        JSONObject img1 = input.getJSONObject(1);
+        assertEquals("image", img1.getString("type"));
+        assertEquals("image/jpeg", img1.getString("mime_type"));
+        assertArrayEquals(ref2Bytes, Base64.getDecoder().decode(img1.getString("data")));
+
+        JSONObject text = input.getJSONObject(2);
+        assertEquals("text", text.getString("type"));
+        assertEquals("融合两张图的风格", text.getString("text"));
+        assertEquals("16:9", request.getJSONObject("response_format").getString("aspect_ratio"));
+    }
 }

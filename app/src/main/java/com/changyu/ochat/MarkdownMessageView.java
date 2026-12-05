@@ -7,10 +7,12 @@ import android.widget.*;
 import io.noties.markwon.Markwon;
 import java.util.*;
 
-/** Reuses each code viewport across streamed snapshots so expansion and scroll positions stay stable. */
+/** Reuses each prose block and code viewport across streamed snapshots so layout, math and scroll positions stay stable. */
 final class MarkdownMessageView extends LinearLayout {
  private final Markwon renderer;private final ThemePalette palette;
- private String source="",messageId="";private boolean streamingMode;private float size=16,extra=0,multiplier=1.18f;
+ private String source="",messageId="";private boolean streamingMode,streamingPadded;
+ private float size=16,extra=0,multiplier=1.18f;
+ private int streamingHighWater,streamingWidth;
  MarkdownMessageView(Context context,Markwon renderer){
   super(context);this.renderer=renderer;palette=ThemePalette.resolve(context);setOrientation(VERTICAL);setTag("markdown-message");
  }
@@ -18,10 +20,14 @@ final class MarkdownMessageView extends LinearLayout {
  void setMarkdown(String source){setMarkdown(source,false);}
  private void setMarkdown(String source,boolean streaming){
   if(source==null)source="";
-  if(this.source.equals(source)&&streamingMode==streaming&&getChildCount()>0)return;this.source=source;streamingMode=streaming;
+  if(this.source.equals(source)&&streamingMode==streaming&&getChildCount()>0)return;
+  boolean hadStreamingPadding=streamingPadded;
+  this.source=source;streamingMode=streaming;
+  if(!streaming||source.isEmpty()){streamingHighWater=0;streamingWidth=0;streamingPadded=false;}
   int cursor=0,index=0;
   for(MarkdownRenderer.Fence fence:MarkdownRenderer.codeBlocks(source)){
-   String prose=source.substring(cursor,fence.start);if(!prose.trim().isEmpty())index=prose(index,prose);
+   String prose=source.substring(cursor,fence.start);
+   for(String block:MarkdownBlocks.splitProse(prose))index=prose(index,block,false);
    int end=fence.bodyEnd;
    if(streaming&&!fence.closed&&!fence.literalMarkup){
     int line=source.lastIndexOf('\n',end-1)+1;
@@ -39,21 +45,71 @@ final class MarkdownMessageView extends LinearLayout {
    }
    code.setSource(raw,fence.language);index++;cursor=fence.end;
   }
-  String tail=source.substring(cursor);if(!tail.trim().isEmpty()||index==0)index=prose(index,tail);
-  if(index<getChildCount())removeViews(index,getChildCount()-index);
- }
- private static final class ProseText extends androidx.appcompat.widget.AppCompatTextView{String rendered;ProseText(Context context){super(context);}}
- private int prose(int index,String source){
-  ProseText text;
-  if(index<getChildCount()&&getChildAt(index) instanceof ProseText)text=(ProseText)getChildAt(index);else{
-   if(index<getChildCount())removeViewAt(index);text=new ProseText(getContext());text.setTextColor(palette.ink);text.setLinkTextColor(palette.primary);
-   addView(text,index,new LayoutParams(-1,-2));
+  String tail=source.substring(cursor);
+  List<String> tailBlocks=MarkdownBlocks.splitProse(tail);
+  if(!tailBlocks.isEmpty()){
+   for(int i=0;i<tailBlocks.size();i++)index=prose(index,tailBlocks.get(i),streaming&&i==tailBlocks.size()-1);
+  }else if(index==0){
+   index=prose(index,"",streaming);
   }
-  if(!source.equals(text.rendered)){text.setTextSize(size);text.setLineSpacing(extra,multiplier);try{MarkdownRenderer.render(renderer,text,source);}catch(RuntimeException malformed){android.util.Log.w("Markdown","Unable to render message markup",malformed);text.setText(source);}text.rendered=source;}return index+1;
+  if(index<getChildCount())removeViews(index,getChildCount()-index);
+  if(!streaming&&hadStreamingPadding)requestLayout();
+ }
+ private static final class ProseText extends androidx.appcompat.widget.AppCompatTextView{String rendered;boolean selectable;ProseText(Context context){super(context);}}
+ private int prose(int index,String source,boolean activeTail){
+  ProseText text;
+  int topMargin=index>0&&getChildAt(index-1) instanceof ProseText?dp(10):0;
+  if(index<getChildCount()&&getChildAt(index) instanceof ProseText){
+   text=(ProseText)getChildAt(index);
+   LayoutParams lp=(LayoutParams)text.getLayoutParams();
+   if(lp.topMargin!=topMargin){lp.topMargin=topMargin;text.setLayoutParams(lp);}
+  }else{
+   if(index<getChildCount())removeViewAt(index);text=new ProseText(getContext());text.setTextColor(palette.ink);text.setLinkTextColor(palette.primary);
+   LayoutParams lp=new LayoutParams(-1,-2);lp.topMargin=topMargin;addView(text,index,lp);
+  }
+  if(!source.equals(text.rendered)){
+   text.setTextSize(size);text.setLineSpacing(extra,multiplier);
+   try{
+    if(activeTail){
+     MarkdownRenderer.renderStreaming(renderer,text,source);
+    }else{
+     MarkdownRenderer.render(renderer,text,source);
+     text.selectable=true;
+    }
+   }catch(RuntimeException malformed){
+    android.util.Log.w("Markdown","Unable to render message markup",malformed);
+    text.setText(source);
+   }
+   text.rendered=source;
+  }else if(!activeTail&&!text.selectable){
+   MarkdownRenderer.enableSelection(text);
+   text.selectable=true;
+  }
+  return index+1;
+ }
+ @Override protected void onMeasure(int widthMeasureSpec,int heightMeasureSpec){
+  super.onMeasure(widthMeasureSpec,heightMeasureSpec);
+  if(streamingMode&&!source.isEmpty()){
+   int width=getMeasuredWidth();
+   if(streamingWidth!=width){streamingWidth=width;streamingHighWater=0;}
+   int height=getMeasuredHeight();
+   if(height<streamingHighWater&&streamingHighWater-height<=dp(160)){
+    streamingPadded=true;
+    setMeasuredDimension(width,resolveSize(streamingHighWater,heightMeasureSpec));
+   }else{
+    streamingHighWater=height;
+    streamingPadded=false;
+   }
+  }else{
+   streamingPadded=false;
+  }
  }
  void setTextSize(float size){this.size=size;for(int i=0;i<getChildCount();i++)if(getChildAt(i) instanceof TextView)((TextView)getChildAt(i)).setTextSize(size);}
  void setLineSpacing(float extra,float multiplier){this.extra=extra;this.multiplier=multiplier;for(int i=0;i<getChildCount();i++)if(getChildAt(i) instanceof TextView)((TextView)getChildAt(i)).setLineSpacing(extra,multiplier);}
- void setMessageId(String id){messageId=id;}
+ void setMessageId(String id){
+  String next=id==null?"":id;
+  if(!messageId.equals(next)){messageId=next;streamingHighWater=0;streamingWidth=0;streamingPadded=false;}
+ }
  String messageId(){return messageId;}
  Bundle codeState(){
   Bundle bundle=new Bundle();int index=0;for(int i=0;i<getChildCount();i++)if(getChildAt(i) instanceof CodeBlockView)bundle.putBundle(Integer.toString(index++),((CodeBlockView)getChildAt(i)).state());

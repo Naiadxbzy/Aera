@@ -130,4 +130,33 @@ public class ImageToolTest {
         assertTrue(restored.imageTool);
         assertEquals("雨夜霓虹街景", restored.text);
     }
+
+    @Test public void prepareHistoryPreservesFileAttachmentDataAndAddsReferenceInstruction() throws Exception {
+        java.io.File temp = java.io.File.createTempFile("ref-preserve-", ".img");
+        try {
+            FileAttachmentData attachment = new FileAttachmentData(temp, "image/png", true);
+            JSONArray userContent = new JSONArray()
+                    .put(new JSONObject().put("type", "text").put("text", "把背景换成雪山"))
+                    .put(new JSONObject().put("type", "image_url").put("image_url", new JSONObject().put("url", attachment)));
+            JSONArray history = new JSONArray()
+                    .put(new JSONObject().put("role", "system").put("content", "保持写实风格"))
+                    .put(new JSONObject().put("role", "user").put("content", userContent));
+
+            JSONArray prepared = ImageToolPrompt.prepareHistory(history, "gpt-image-1", "16:9", 2);
+            assertEquals(2, prepared.length());
+            String systemText = prepared.getJSONObject(0).getString("content");
+            assertTrue(systemText.contains("保持写实风格"));
+            assertTrue(systemText.contains("2 张参考图"));
+            assertTrue(systemText.contains("原样传给生图模型"));
+
+            Object preservedUrl = prepared.getJSONObject(1).getJSONArray("content")
+                    .getJSONObject(1).getJSONObject("image_url").get("url");
+            assertTrue("FileAttachmentData must not be serialized to placeholder string",
+                    preservedUrl instanceof FileAttachmentData);
+            assertEquals(temp, ((FileAttachmentData) preservedUrl).file);
+            assertEquals("保持写实风格", history.getJSONObject(0).getString("content"));
+        } finally {
+            temp.delete();
+        }
+    }
 }

@@ -47,4 +47,70 @@ public class DocumentProtocolTest {
  @Test public void chatRejectsNonPdfBinaryFileInsteadOfReplacingItWithText()throws Exception{
   try{body(ChatApiClient.CHAT_COMPLETIONS,history("input_file","data:application/zip;base64,UEsDBA=="));fail();}catch(IllegalArgumentException expected){assertTrue(expected.getMessage().contains("PDF"));}
  }
+ @Test public void uniqueFilenameDisambiguatesDuplicatePdfNamesAndNormalizesExtension(){
+  java.util.Set<String> used=new java.util.HashSet<>();
+  assertEquals("report.pdf",AttachmentBatch.uniqueFilename("report.pdf","application/pdf",used));
+  assertEquals("report (2).pdf",AttachmentBatch.uniqueFilename("report.pdf","application/pdf",used));
+  assertEquals("REPORT (3).PDF",AttachmentBatch.uniqueFilename("REPORT.PDF","application/pdf",used));
+  assertEquals("scan.pdf",AttachmentBatch.uniqueFilename("scan","application/pdf",used));
+  assertEquals("scan (2).pdf",AttachmentBatch.uniqueFilename("scan","application/pdf",used));
+  assertEquals("attachment.pdf",AttachmentBatch.uniqueFilename("","application/pdf",used));
+ }
+ @Test public void duplicateNamedPdfsInSameMessageAndAcrossTurnsAreAllSentWithDistinctNames()throws Exception{
+  String pdf1="data:application/pdf;base64,"+Base64.getEncoder().encodeToString("%PDF-1.7\nFIRST_DOCUMENT".getBytes(StandardCharsets.UTF_8));
+  String pdf2="data:application/pdf;base64,"+Base64.getEncoder().encodeToString("%PDF-1.7\nSECOND_DOCUMENT".getBytes(StandardCharsets.UTF_8));
+  String pdf3="data:application/pdf;base64,"+Base64.getEncoder().encodeToString("%PDF-1.7\nTHIRD_DOCUMENT".getBytes(StandardCharsets.UTF_8));
+  JSONArray history=new JSONArray()
+   .put(new JSONObject().put("role","user").put("content",new JSONArray()
+    .put(new JSONObject().put("type","text").put("text","compare first two"))
+    .put(new JSONObject().put("type","file").put("file",new JSONObject().put("filename","合同.pdf").put("file_data",pdf1)))
+    .put(new JSONObject().put("type","file").put("file",new JSONObject().put("filename","合同.pdf").put("file_data",pdf2)))))
+   .put(new JSONObject().put("role","assistant").put("content","received"))
+   .put(new JSONObject().put("role","user").put("content",new JSONArray()
+    .put(new JSONObject().put("type","text").put("text","now compare third"))
+    .put(new JSONObject().put("type","file").put("file",new JSONObject().put("filename","合同.pdf").put("file_data",pdf3)))));
+  String before=history.toString();
+  for(String protocol:PROTOCOLS){
+   JSONObject sent=body(protocol,history);
+   assertEquals("request construction must not mutate stored history",before,history.toString());
+   if(ChatApiClient.CHAT_COMPLETIONS.equals(protocol)){
+    JSONArray turn1=sent.getJSONArray("messages").getJSONObject(0).getJSONArray("content");
+    JSONArray turn3=sent.getJSONArray("messages").getJSONObject(2).getJSONArray("content");
+    assertEquals(3,turn1.length());
+    assertEquals("合同.pdf",turn1.getJSONObject(1).getJSONObject("file").getString("filename"));
+    assertEquals(pdf1,turn1.getJSONObject(1).getJSONObject("file").getString("file_data"));
+    assertEquals("合同 (2).pdf",turn1.getJSONObject(2).getJSONObject("file").getString("filename"));
+    assertEquals(pdf2,turn1.getJSONObject(2).getJSONObject("file").getString("file_data"));
+    assertEquals("合同 (3).pdf",turn3.getJSONObject(1).getJSONObject("file").getString("filename"));
+    assertEquals(pdf3,turn3.getJSONObject(1).getJSONObject("file").getString("file_data"));
+   }else if(ChatApiClient.RESPONSES.equals(protocol)){
+    JSONArray turn1=sent.getJSONArray("input").getJSONObject(0).getJSONArray("content");
+    JSONArray turn3=sent.getJSONArray("input").getJSONObject(2).getJSONArray("content");
+    assertEquals(3,turn1.length());
+    assertEquals("合同.pdf",turn1.getJSONObject(1).getString("filename"));
+    assertEquals(pdf1,turn1.getJSONObject(1).getString("file_data"));
+    assertEquals("合同 (2).pdf",turn1.getJSONObject(2).getString("filename"));
+    assertEquals(pdf2,turn1.getJSONObject(2).getString("file_data"));
+    assertEquals("合同 (3).pdf",turn3.getJSONObject(1).getString("filename"));
+    assertEquals(pdf3,turn3.getJSONObject(1).getString("file_data"));
+   }else if(ChatApiClient.ANTHROPIC.equals(protocol)){
+    JSONArray turn1=sent.getJSONArray("messages").getJSONObject(0).getJSONArray("content");
+    JSONArray turn3=sent.getJSONArray("messages").getJSONObject(2).getJSONArray("content");
+    assertEquals(3,turn1.length());
+    assertEquals("合同.pdf",turn1.getJSONObject(1).getString("title"));
+    assertEquals(pdf1,"data:application/pdf;base64,"+turn1.getJSONObject(1).getJSONObject("source").getString("data"));
+    assertEquals("合同 (2).pdf",turn1.getJSONObject(2).getString("title"));
+    assertEquals(pdf2,"data:application/pdf;base64,"+turn1.getJSONObject(2).getJSONObject("source").getString("data"));
+    assertEquals("合同 (3).pdf",turn3.getJSONObject(1).getString("title"));
+    assertEquals(pdf3,"data:application/pdf;base64,"+turn3.getJSONObject(1).getJSONObject("source").getString("data"));
+   }else{
+    JSONArray turn1=sent.getJSONArray("contents").getJSONObject(0).getJSONArray("parts");
+    JSONArray turn3=sent.getJSONArray("contents").getJSONObject(2).getJSONArray("parts");
+    assertEquals(3,turn1.length());
+    assertEquals(pdf1,"data:application/pdf;base64,"+turn1.getJSONObject(1).getJSONObject("inlineData").getString("data"));
+    assertEquals(pdf2,"data:application/pdf;base64,"+turn1.getJSONObject(2).getJSONObject("inlineData").getString("data"));
+    assertEquals(pdf3,"data:application/pdf;base64,"+turn3.getJSONObject(1).getJSONObject("inlineData").getString("data"));
+   }
+  }
+ }
 }

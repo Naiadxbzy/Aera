@@ -127,4 +127,43 @@ public class MediaStorageRegressionTest {
             store.delete(id);
         }
     }
+
+    @Test public void referenceImagesAreStoredCopiedLoadedAndDeletedWithJob() throws Exception {
+        String job1 = MediaGenerationStore.newId();
+        String job2 = MediaGenerationStore.newId();
+        File importDir = new File(context.getFilesDir(), "imported_attachments");
+        assertTrue(importDir.isDirectory() || importDir.mkdirs());
+        File source = File.createTempFile("studio-ref-", ".png", importDir);
+        byte[] png = new byte[]{(byte) 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4, 5, 6};
+        JSONObject descriptor = null;
+        try {
+            try (FileOutputStream out = new FileOutputStream(source)) { out.write(png); }
+            Uri uri = FileProvider.getUriForFile(context, context.getPackageName() + ".attachments", source);
+            descriptor = AttachmentBatch.descriptor(context.getContentResolver(), uri).put("displayName", "style.png");
+            org.json.JSONArray stored = store.storeReferences(job1, java.util.Collections.singletonList(descriptor), context);
+            assertEquals(1, stored.length());
+            assertEquals("image/png", stored.getJSONObject(0).getString("mime"));
+
+            java.util.List<MediaGenerationClient.ReferenceImage> loaded1 = store.loadReferences(job1, stored);
+            assertEquals(1, loaded1.size());
+            byte[] actual1 = new byte[png.length];
+            try (DataInputStream in = new DataInputStream(new FileInputStream(loaded1.get(0).data.file))) { in.readFully(actual1); }
+            assertArrayEquals(png, actual1);
+
+            org.json.JSONArray copied = store.copyReferences(job1, job2, stored);
+            store.delete(job1);
+            assertFalse(loaded1.get(0).data.file.exists());
+
+            java.util.List<MediaGenerationClient.ReferenceImage> loaded2 = store.loadReferences(job2, copied);
+            assertEquals(1, loaded2.size());
+            byte[] actual2 = new byte[png.length];
+            try (DataInputStream in = new DataInputStream(new FileInputStream(loaded2.get(0).data.file))) { in.readFully(actual2); }
+            assertArrayEquals(png, actual2);
+        } finally {
+            if (descriptor != null) AttachmentSnapshots.discard(context, descriptor);
+            source.delete();
+            store.delete(job1);
+            store.delete(job2);
+        }
+    }
 }

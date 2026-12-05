@@ -140,13 +140,21 @@ final class MarkdownRenderer {
   }catch(Exception e){return false;}
  }
  
- static void render(Markwon renderer,TextView view,String source){
-  if(view.getMovementMethod()!=SelectableSpanTouch.MOVEMENT){
+ static void enableSelection(TextView view){
+  if(view.getMovementMethod()!=SelectableSpanTouch.MOVEMENT||!view.isTextSelectable()){
    view.setTextIsSelectable(true);
    view.setMovementMethod(SelectableSpanTouch.MOVEMENT);
    view.setLinksClickable(true);
    view.setOnTouchListener(new SelectableSpanTouch());
   }
+ }
+
+ static void render(Markwon renderer,TextView view,String source){
+  enableSelection(view);
+  renderer.setMarkdown(view,source==null?"":source);
+ }
+
+ static void renderStreaming(Markwon renderer,TextView view,String source){
   renderer.setMarkdown(view,source==null?"":source);
  }
  
@@ -159,6 +167,11 @@ final class MarkdownRenderer {
    .usePlugin(io.noties.markwon.ext.latex.JLatexMathPlugin.create(15*context.getResources().getDisplayMetrics().scaledDensity,b->{
     b.inlinesEnabled(true).errorHandler((x,e)->null).theme().textColor(palette.ink).blockFitCanvas(true);
    }))
+   .usePlugin(new AbstractMarkwonPlugin(){
+    @Override public void beforeSetText(TextView textView,Spanned markdown){
+     transferAsyncDrawables(textView,markdown);
+    }
+   })
    .usePlugin(new AbstractMarkwonPlugin(){
     private final ThreadLocal<Boolean> guards=new ThreadLocal<>();
     public String processMarkdown(String markdown){
@@ -226,6 +239,40 @@ final class MarkdownRenderer {
    .build();
  }
  
+ private static void transferAsyncDrawables(TextView textView,Spanned markdown){
+  CharSequence current=textView.getText();
+  if(!(current instanceof Spanned)||current.length()==0||markdown.length()==0)return;
+  io.noties.markwon.image.AsyncDrawableSpan[] oldSpans=((Spanned)current).getSpans(0,current.length(),io.noties.markwon.image.AsyncDrawableSpan.class);
+  if(oldSpans==null||oldSpans.length==0)return;
+  io.noties.markwon.image.AsyncDrawableSpan[] newSpans=markdown.getSpans(0,markdown.length(),io.noties.markwon.image.AsyncDrawableSpan.class);
+  if(newSpans==null||newSpans.length==0)return;
+  Map<String,ArrayDeque<io.noties.markwon.image.AsyncDrawable>> cache=new HashMap<>();
+  for(io.noties.markwon.image.AsyncDrawableSpan span:oldSpans){
+   io.noties.markwon.image.AsyncDrawable drawable=span.getDrawable();
+   if(drawable.hasResult()&&drawable.getResult()!=null&&!drawable.getBounds().isEmpty()){
+    String key=span.getClass().getName()+'\0'+drawable.getDestination();
+    cache.computeIfAbsent(key,k->new ArrayDeque<>()).addLast(drawable);
+   }
+  }
+  if(cache.isEmpty())return;
+  for(io.noties.markwon.image.AsyncDrawableSpan span:newSpans){
+   io.noties.markwon.image.AsyncDrawable next=span.getDrawable();
+   if(next.hasResult())continue;
+   String key=span.getClass().getName()+'\0'+next.getDestination();
+   ArrayDeque<io.noties.markwon.image.AsyncDrawable> queue=cache.get(key);
+   if(queue==null||queue.isEmpty())continue;
+   io.noties.markwon.image.AsyncDrawable previous=queue.removeFirst();
+   android.graphics.drawable.Drawable result=previous.getResult();
+   if(result==null)continue;
+   boolean hasDims=previous.hasKnownDimensions();
+   int canvasWidth=previous.getLastKnownCanvasWidth();
+   float textSize=previous.getLastKnowTextSize();
+   previous.clearResult();
+   if(hasDims)next.initWithKnownDimensions(canvasWidth,textSize);
+   next.setResult(result);
+  }
+ }
+
  private static android.graphics.drawable.GradientDrawable createRoundDrawable(Context context,int color,int radius){
   android.graphics.drawable.GradientDrawable d=new android.graphics.drawable.GradientDrawable();
   d.setColor(color);
