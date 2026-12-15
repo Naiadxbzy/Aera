@@ -36,7 +36,7 @@ public class MediaStudioActivity extends AppCompatActivity {
     private final ExecutorService files = Executors.newSingleThreadExecutor();
     private final Runnable refresh = this::refreshHistory;
     private String sessionId, providerId, exportId = "", preferredProvider = "";
-    private boolean video, allSessions, refreshing, pendingRefresh, started, loadingReferences;
+    private boolean video, gifMode, allSessions, refreshing, pendingRefresh, started, loadingReferences;
     private EditText prompt;
     private AutoCompleteTextView model;
     private Button typeChoice, providerChoice, sizeChoice, durationChoice, addReference, submit;
@@ -64,6 +64,7 @@ public class MediaStudioActivity extends AppCompatActivity {
         if (saved != null) {
             providerId = saved.getString("providerId", providerId);
             video = saved.getBoolean("video");
+            gifMode = saved.getBoolean("gifMode");
             allSessions = saved.getBoolean("all");
             exportId = saved.getString("exportId", "");
             submitAgainAt = saved.getLong("submitAgainAt");
@@ -90,9 +91,24 @@ public class MediaStudioActivity extends AppCompatActivity {
         LinearLayout body = column();
         body.setPadding(dp(18), 0, dp(18), dp(28));
         body.setFocusableInTouchMode(true);
-        typeChoice = field(body, "生成类型", v -> choose("生成类型", new String[]{"图片", "视频"}, video ? 1 : 0, index -> {
-            if (video != (index == 1)) {
-                video = index == 1;
+        LinearLayout localBanner = column();
+        localBanner.setPadding(dp(14), dp(12), dp(14), dp(12));
+        localBanner.setBackground(UiStyle.surface(this, palette.surface, 16, true));
+        localBanner.addView(UiStyle.text(this, "本地制作 GIF 与视频", 15, palette.ink, true));
+        localBanner.addView(UiStyle.text(this, "无需消耗 API：多图制 GIF、多图合成 MP4、视频裁剪转 GIF", 12, palette.muted, false));
+        LinearLayout localBtns = row();
+        action(localBtns, "多图制 GIF", v -> startActivity(MediaComposerActivity.intent(this, sessionId, MediaComposerActivity.MODE_IMAGES_TO_GIF)));
+        action(localBtns, "多图制视频", v -> startActivity(MediaComposerActivity.intent(this, sessionId, MediaComposerActivity.MODE_IMAGES_TO_MP4)));
+        action(localBtns, "视频转 GIF", v -> startActivity(MediaComposerActivity.intent(this, sessionId, MediaComposerActivity.MODE_VIDEO_TO_GIF)));
+        localBanner.addView(localBtns, spaced());
+        body.addView(localBanner, spaced());
+        typeChoice = field(body, "AI 生成类型", v -> choose("AI 生成类型", new String[]{"图片", "视频", "GIF 动图"},
+                gifMode ? 2 : video ? 1 : 0, index -> {
+            boolean nextVideo = index == 1;
+            boolean nextGif = index == 2;
+            if (video != nextVideo || gifMode != nextGif) {
+                video = nextVideo;
+                gifMode = nextGif;
                 resetModel();
                 renderOptions();
             }
@@ -170,20 +186,29 @@ public class MediaStudioActivity extends AppCompatActivity {
         return attachmentUi;
     }
 
+    private boolean usesVideoEndpoint() {
+        return video || gifMode;
+    }
+
     private boolean supportsReferences() {
-        return !video || gemini();
+        return true;
+    }
+
+    private int maxReferenceCount() {
+        return (usesVideoEndpoint() && !gemini()) ? 1 : AttachmentBatch.MAX_COUNT;
     }
 
     private void openReferencePicker() {
-        if (referenceImages.size() >= AttachmentBatch.MAX_COUNT) {
-            toast("最多添加 " + AttachmentBatch.MAX_COUNT + " 张参考图");
+        int maxRefs = maxReferenceCount();
+        if (referenceImages.size() >= maxRefs) {
+            toast("当前模式最多添加 " + maxRefs + " 张参考图");
             return;
         }
         Intent pick;
         if (Build.VERSION.SDK_INT >= 33) {
             pick = new Intent(android.provider.MediaStore.ACTION_PICK_IMAGES).setType("image/*");
             pick.putExtra(android.provider.MediaStore.EXTRA_PICK_IMAGES_MAX,
-                    Math.min(AttachmentBatch.MAX_COUNT - referenceImages.size(), android.provider.MediaStore.getPickImagesMaxLimit()));
+                    Math.min(maxRefs - referenceImages.size(), android.provider.MediaStore.getPickImagesMaxLimit()));
         } else {
             pick = AttachmentSelection.documents(true);
         }
@@ -301,7 +326,7 @@ public class MediaStudioActivity extends AppCompatActivity {
         });
     }
 
-    private String lastModelKey() { return "media.model." + providerId + (video ? ".video" : ".image"); }
+    private String lastModelKey() { return "media.model." + providerId + (usesVideoEndpoint() ? ".video" : ".image"); }
 
     private void resetModel() {
         preferredProvider = providerId;
@@ -309,8 +334,8 @@ public class MediaStudioActivity extends AppCompatActivity {
         String last = prefs.getString(lastModelKey(), "");
         if (!last.isEmpty()) choices.add(last);
         JSONObject provider = selected();
-        String suggestion = gemini() ? (video ? "gemini-omni-1.2-flash" : "gemini-3.1-flash-image")
-                : video ? "" : "gpt-image-1";
+        String suggestion = gemini() ? (usesVideoEndpoint() ? "gemini-omni-1.2-flash" : "gemini-3.1-flash-image")
+                : usesVideoEndpoint() ? "" : "gpt-image-1";
         if (!suggestion.isEmpty()) choices.add(suggestion);
         JSONArray configured = provider == null ? null : provider.optJSONArray("models");
         if (configured != null) for (int i = 0; i < configured.length(); i++) {
@@ -321,20 +346,20 @@ public class MediaStudioActivity extends AppCompatActivity {
         model.setText(last.isEmpty() ? suggestion : last, false);
         model.setOnClickListener(v -> model.showDropDown());
         size = "";
-        seconds = 0;
+        seconds = gifMode ? 4 : 0;
     }
 
     private void chooseSize() {
         String[] values = gemini()
-                ? (video ? new String[]{"", "16:9", "9:16"} : new String[]{"", "1:1", "16:9", "9:16", "4:3", "3:4"})
-                : (video ? new String[]{"", "1280x720", "720x1280"} : new String[]{"", "1024x1024", "1536x1024", "1024x1536"});
+                ? (usesVideoEndpoint() ? new String[]{"", "16:9", "9:16"} : new String[]{"", "1:1", "16:9", "9:16", "4:3", "3:4"})
+                : (usesVideoEndpoint() ? new String[]{"", "1280x720", "720x1280"} : new String[]{"", "1024x1024", "1536x1024", "1024x1536"});
         String[] titles = values.clone();
         titles[0] = "模型默认";
         choose("画幅", titles, java.util.Arrays.asList(values).indexOf(size), i -> {size = values[i]; renderOptions();});
     }
 
     private void chooseDuration() {
-        int[] values = gemini() ? new int[]{0, 4, 8} : new int[]{0, 4, 8, 12};
+        int[] values = gemini() ? new int[]{0, 4, 6, 8, 10, 12, 15} : new int[]{0, 4, 8, 12};
         String[] titles = new String[values.length];
         int selected = 0;
         for (int i=0; i<values.length; i++) {
@@ -346,16 +371,16 @@ public class MediaStudioActivity extends AppCompatActivity {
 
     private void renderOptions() {
         JSONObject p=selected();
-        typeChoice.setText(video ? "视频" : "图片");
+        typeChoice.setText(gifMode ? "GIF 动图（AI 视频自动转 GIF）" : video ? "视频" : "图片");
         providerChoice.setText(p==null ? "配置供应商…" : p.optString("name", "供应商"));
         sizeChoice.setText(size.isEmpty() ? "模型默认" : size);
-        durationChoice.setVisibility(video ? View.VISIBLE : View.GONE);
-        lengthLabel.setVisibility(video ? View.VISIBLE : View.GONE);
+        durationChoice.setVisibility(usesVideoEndpoint() ? View.VISIBLE : View.GONE);
+        lengthLabel.setVisibility(usesVideoEndpoint() ? View.VISIBLE : View.GONE);
         durationChoice.setText(seconds==0 ? "模型默认" : seconds+" 秒");
         referenceSection.setVisibility(supportsReferences() ? View.VISIBLE : View.GONE);
         addReference.setText(referenceImages.isEmpty() ? "添加参考图" : "添加参考图（" + referenceImages.size() + "）");
-        addReference.setEnabled(!loadingReferences && referenceImages.size() < AttachmentBatch.MAX_COUNT);
-        submit.setText(video ? "生成视频" : "生成图片");
+        addReference.setEnabled(!loadingReferences && referenceImages.size() < maxReferenceCount());
+        submit.setText(gifMode ? "AI 制作 GIF 动图" : video ? "生成视频" : "生成图片");
         long wait = submitAgainAt - android.os.SystemClock.uptimeMillis();
         submit.setEnabled(p != null && !loadingReferences && wait <= 0);
         if (wait > 0) submit.postDelayed(() -> {
@@ -370,14 +395,21 @@ public class MediaStudioActivity extends AppCompatActivity {
         if (text.isEmpty()) {prompt.setError("请输入提示词");prompt.requestFocus();return;}
         JSONObject provider=selected();
         if (provider==null) return;
+        String operation = gifMode ? MediaGenerationService.OP_AI_GIF : MediaGenerationService.OP_AI;
+        boolean jobVideo = video;
+        int jobSeconds = usesVideoEndpoint() ? seconds : 0;
         boolean attachRefs = supportsReferences() && !referenceImages.isEmpty();
+        if (attachRefs && referenceImages.size() > maxReferenceCount()) {
+            toast("当前模式最多支持 " + maxReferenceCount() + " 张参考图，请先移除多余参考图");
+            return;
+        }
         if (!attachRefs) {
             try {
                 JSONObject job=new JSONObject().put("id", MediaGenerationStore.newId()).put("sessionId",sessionId)
                         .put("createdAt",System.currentTimeMillis()).put("providerId",providerId)
                         .put("providerName",provider.optString("name")).put("endpoint",MediaGenerationService.endpointIdentity(provider))
-                        .put("model",modelId).put("prompt",text).put("video",video).put("size",size)
-                        .put("seconds",video?seconds:0);
+                        .put("model",modelId).put("prompt",text).put("operation", operation).put("video",jobVideo).put("size",size)
+                        .put("seconds",jobSeconds);
                 MediaGenerationService.start(this,job);
                 submitAgainAt = android.os.SystemClock.uptimeMillis() + 1000;
                 renderOptions();
@@ -389,8 +421,6 @@ public class MediaStudioActivity extends AppCompatActivity {
         List<JSONObject> snapshot = new ArrayList<>(referenceImages);
         String jobId = MediaGenerationStore.newId();
         String chosenProviderId = providerId, chosenSize = size;
-        boolean chosenVideo = video;
-        int chosenSeconds = video ? seconds : 0;
         String modelPrefKey = lastModelKey();
         loadingReferences = true;
         renderOptions();
@@ -401,8 +431,8 @@ public class MediaStudioActivity extends AppCompatActivity {
                 JSONObject job = new JSONObject().put("id", jobId).put("sessionId", sessionId)
                         .put("createdAt", System.currentTimeMillis()).put("providerId", chosenProviderId)
                         .put("providerName", provider.optString("name")).put("endpoint", MediaGenerationService.endpointIdentity(provider))
-                        .put("model", modelId).put("prompt", text).put("video", chosenVideo).put("size", chosenSize)
-                        .put("seconds", chosenSeconds).put("references", storedRefs);
+                        .put("model", modelId).put("prompt", text).put("operation", operation).put("video", jobVideo).put("size", chosenSize)
+                        .put("seconds", jobSeconds).put("references", storedRefs);
                 runOnUiThread(() -> {
                     loadingReferences = false;
                     if (isDestroyed()) { files.execute(() -> { try { store.delete(jobId); } catch (Exception ignored) {} }); return; }
@@ -454,7 +484,7 @@ public class MediaStudioActivity extends AppCompatActivity {
         out.putString("prompt",prompt.getText().toString());
         out.putString("model",model.getText().toString());
         out.putString("providerId",providerId);
-        out.putBoolean("video",video);out.putString("size",size);out.putInt("seconds",seconds);
+        out.putBoolean("video",video);out.putBoolean("gifMode",gifMode);out.putString("size",size);out.putInt("seconds",seconds);
         out.putBoolean("all",allSessions);out.putString("exportId",exportId);
         out.putLong("submitAgainAt", submitAgainAt);
         if (!referenceImages.isEmpty()) {
@@ -494,7 +524,15 @@ public class MediaStudioActivity extends AppCompatActivity {
             LinearLayout card=column();
             card.setPadding(dp(14),dp(10),dp(14),dp(10));
             card.setBackground(UiStyle.surface(this,palette.surface,16,true));
-            String type=job.optBoolean("video")?"视频":"图片";
+            String op = job.optString("operation", MediaGenerationService.OP_AI);
+            boolean isLocal = MediaGenerationService.isLocalOperation(op);
+            String mime = job.optString("mime");
+            boolean isVideoResult = mime.startsWith("video/") || (job.optBoolean("video") && !"image/gif".equals(mime));
+            String type = MediaGenerationService.OP_IMAGES_TO_GIF.equals(op) || MediaGenerationService.OP_VIDEO_TO_GIF.equals(op)
+                    ? "本地 GIF"
+                    : MediaGenerationService.OP_IMAGES_TO_MP4.equals(op) ? "本地视频"
+                    : (MediaGenerationService.OP_AI_GIF.equals(op) || "image/gif".equals(mime)) ? "GIF 动图"
+                    : isVideoResult ? "视频" : "图片";
             JSONArray refs = job.optJSONArray("references");
             int refCount = refs != null ? refs.length() : job.optInt("referenceCount", 0);
             String refNote = refCount > 0 ? " · 含 " + refCount + " 张参考图" : "";
@@ -506,17 +544,21 @@ public class MediaStudioActivity extends AppCompatActivity {
             card.addView(UiStyle.text(this,status,13,palette.muted,false));
             LinearLayout actions=row();
             if (completed) {
-                action(actions,"预览",v -> MediaPreview.show(this,store.resultFile(id),job.optString("mime")));
+                Runnable convertToGif = isVideoResult
+                        ? () -> startActivity(MediaComposerActivity.convertVideoIntent(this, sessionId, id))
+                        : null;
+                action(actions,"预览",v -> MediaPreview.show(this,store.resultFile(id),mime,convertToGif));
+                if (isVideoResult) action(actions,"转为 GIF",v -> convertToGif.run());
                 action(actions,"保存到…",v -> saveAs(job));
             } else if (active) {
                 action(actions,"停止",v -> {
                     v.setEnabled(false);
                     MediaGenerationService.stop(id);
-                    toast("正在停止接收，供应商可能仍在生成。");
+                    toast(isLocal ? "正在停止本地制作。" : "正在停止接收，供应商可能仍在生成。");
                 });
             } else {
                 if (!job.optString("remoteId").isEmpty()) action(actions,"继续获取",v -> resume(job));
-                action(actions,"重新生成",v -> regenerate(job));
+                if (!isLocal) action(actions,"重新生成",v -> regenerate(job));
             }
             if (!active) action(actions,"删除",v -> delete(job));
             card.addView(actions);

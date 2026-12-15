@@ -270,12 +270,13 @@ public class MainActivity extends AppCompatActivity {
   if(session==null)return;
   String id=session.optString("id");
   hideKeyboard();
-  ChoiceDialogs.single(this,"对话操作",new String[]{"查找消息","导出为 Markdown","对话设置","图片与视频"},-1,which->{
+  ChoiceDialogs.single(this,"对话操作",new String[]{"查找消息","导出为 Markdown","对话设置","图片与视频","制作 GIF / 视频"},-1,which->{
    if(!id.equals(visibleSession))return;
    if(which==0){setAttachmentChoices(false);conversationFind.show();}
    else if(which==1)startMarkdownExport(id,"");
    else if(which==2)showConversationSettings();
-   else startActivity(MediaStudioActivity.intent(this,id,scoped().getString("providerId","")));
+   else if(which==3)startActivity(MediaStudioActivity.intent(this,id,scoped().getString("providerId","")));
+   else startActivity(MediaComposerActivity.intent(this,id,MediaComposerActivity.MODE_IMAGES_TO_GIF));
   });
  }
  private View buildConversation(){conversationScroll=new FollowOutput.ConversationScrollView(this);conversationScroll.setFillViewport(true);conversationScroll.setClipToPadding(false);conversationScroll.setVerticalScrollBarEnabled(false);messageList=new LinearLayout(this);messageList.setOrientation(LinearLayout.VERTICAL);messageList.setPadding(dp(24),dp(16),dp(24),dp(24));LinearLayout w=new LinearLayout(this);w.setOrientation(LinearLayout.VERTICAL);w.setGravity(Gravity.CENTER_HORIZONTAL);w.setPadding(0,dp(52),0,dp(32));if(HomeCopy.isIconMode(prefs)){ImageView welcome=WelcomeImage.create(this,prefs.getString("welcomeImageUri",""),prefs.getString("welcomeImageShape","circle"));if(welcome!=null)w.addView(welcome,new LinearLayout.LayoutParams(dp(76),dp(76)));else w.addView(label(HomeCopy.get(prefs,"welcomeSymbol"),38,purple,true));}else{TextView welcomeTitle=label(HomeCopy.get(prefs,"welcomeTitle"),26,ink,true);welcomeTitle.setGravity(Gravity.CENTER);w.addView(welcomeTitle);TextView welcomeBody=label(HomeCopy.get(prefs,"welcomeBody"),15,muted,false);welcomeBody.setGravity(Gravity.CENTER);welcomeBody.setLineSpacing(dp(4),1.15f);welcomeBody.setPadding(dp(16),dp(16),dp(16),0);w.addView(welcomeBody);}messageList.addView(w,new LinearLayout.LayoutParams(-1,-2));messageList.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->w.setVisibility(messageList.getChildCount()>1?View.GONE:View.VISIBLE));conversationScroll.addView(messageList);conversationScroll.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);FrameLayout host=new FrameLayout(this);host.addView(conversationScroll,new FrameLayout.LayoutParams(-1,-1));bottomButton=vectorButton(R.drawable.ic_arrow_down,"回到底部",muted);bottomButton.setBackground(roundDrawable(card,20));bottomButton.setVisibility(View.INVISIBLE);FrameLayout.LayoutParams buttonParams=new FrameLayout.LayoutParams(dp(40),dp(40),Gravity.BOTTOM|Gravity.RIGHT);buttonParams.setMargins(dp(12),dp(12),dp(12),dp(12));host.addView(bottomButton,buttonParams);follow=new FollowOutput(conversationScroll,detached->updateBottomButton());conversationScroll.setOnScrollChangeListener((v,x,y,oldX,oldY)->updateBottomButton());conversationScroll.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->updateBottomButton());messageList.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->updateBottomButton());bottomButton.setOnClickListener(v->jumpToBottom());return host;}
@@ -380,11 +381,17 @@ public class MainActivity extends AppCompatActivity {
    int pillBg=androidx.core.graphics.ColorUtils.blendARGB(card,purple,.10f);
    imageToolBar.setBackground(UiStyle.surface(this,pillBg,14,false));
    imageToolSummary.setTextColor(ThemePalette.readable(purple,pillBg));
-   String caption="✦ 生成图片 · "+config.modeLabel()+(config.model.isEmpty()?"":" · "+config.model)+"  ▾";
+   String caption="✦ "+config.actionLabel()+" · "+config.modeLabel()+(config.model.isEmpty()?"":" · "+config.model)+"  ▾";
    UiStyle.textIfChanged(imageToolSummary,caption);
    UiStyle.clickable(imageToolButton,pillBg,14,false);
    imageToolButton.setImageTintList(android.content.res.ColorStateList.valueOf(ThemePalette.readable(purple,pillBg)));
-   if(composer!=null)composer.setHint(config.isAiMode()?"描述你想要的图片（可附加参考图），AI 会分析并编写提示词…":"直接输入生图提示词（可附加参考图）…");
+   if(composer!=null){
+    String hint;
+    if(config.isVideo())hint=config.isAiMode()?"描述你想要的视频画面与动作，AI 会分析并编写提示词…":"直接输入视频生成提示词…";
+    else if(config.isGif())hint=config.isAiMode()?"描述你想要的 GIF 动图，AI 会生成短视频并自动转为 GIF…":"直接输入 GIF 动图提示词…";
+    else hint=config.isAiMode()?"描述你想要的图片（可附加参考图），AI 会分析并编写提示词…":"直接输入生图提示词（可附加参考图）…";
+    composer.setHint(hint);
+   }
   }else{
    android.util.TypedValue background=new android.util.TypedValue();
    getTheme().resolveAttribute(android.R.attr.selectableItemBackgroundBorderless,background,true);
@@ -400,7 +407,9 @@ public class MainActivity extends AppCompatActivity {
    imageToolEnabled=true;
    renderImageToolBar();
    scheduleComposerDraft();
-  },()->setImageToolEnabled(false),()->startActivity(MediaStudioActivity.intent(this,visibleSession,scoped().getString("providerId",""))));
+  },()->setImageToolEnabled(false),
+   ()->startActivity(MediaStudioActivity.intent(this,visibleSession,scoped().getString("providerId",""))),
+   ()->startActivity(MediaComposerActivity.intent(this,visibleSession,MediaComposerActivity.MODE_IMAGES_TO_GIF)));
  }
  private void showPromptLibrary(){
   setAttachmentChoices(false);
@@ -832,10 +841,10 @@ public class MainActivity extends AppCompatActivity {
    String imageProblem=imageTool.validate(ImageToolConfig.findProvider(ModelStore.read(prefs),imageTool.providerId));
    if(!imageProblem.isEmpty()){
     TextView hint=label(imageProblem+"\n输入内容已保留。",15,ink,false);
-    PanelDialog dialog=new PanelDialog(this,"生成图片工具未就绪","",hint).compact()
+    PanelDialog dialog=new PanelDialog(this,imageTool.actionLabel()+"工具未就绪","",hint).compact()
      .action(AlertDialog.BUTTON_NEGATIVE,"取消",null)
-     .action(AlertDialog.BUTTON_POSITIVE,"配置生图工具",this::showImageToolSheet);
-    if(imageToolEnabled)dialog.action(AlertDialog.BUTTON_NEUTRAL,"关闭生图继续",()->{setImageToolEnabled(false);retry.run();});
+     .action(AlertDialog.BUTTON_POSITIVE,"配置媒体工具",this::showImageToolSheet);
+    if(imageToolEnabled)dialog.action(AlertDialog.BUTTON_NEUTRAL,"关闭工具继续",()->{setImageToolEnabled(false);retry.run();});
     dialog.show();
     return false;
    }
@@ -879,7 +888,7 @@ public class MainActivity extends AppCompatActivity {
   for(JSONObject attachment:pendingAttachments){String payload=preparedAttachments.get(AttachmentBatch.attachmentKey(attachment));if(payload==null||AttachmentBatch.isFailure(payload)){Toast.makeText(this,payload==null?"附件尚未准备完成":AttachmentBatch.failureMessage(payload),Toast.LENGTH_LONG).show();return;}}
   String text=composer.getText().toString().trim();if(text.isEmpty()&&pendingAttachments.isEmpty())return;
   ImageToolConfig activeImageTool=currentImageTool();
-  if(activeImageTool!=null&&!activeImageTool.isAiMode()&&text.isEmpty()){Toast.makeText(this,"请输入图片生成提示词",Toast.LENGTH_SHORT).show();return;}
+  if(activeImageTool!=null&&!activeImageTool.isAiMode()&&text.isEmpty()){Toast.makeText(this,"请输入"+activeImageTool.mediaLabel()+"生成提示词",Toast.LENGTH_SHORT).show();return;}
   if(!preflight(false,activeImageTool,this::sendMessage))return;
   String sent=text.isEmpty()?"已添加附件":text;JSONArray descriptors=new JSONArray();
   long inlineCharacters=0;
@@ -1345,7 +1354,8 @@ public class MainActivity extends AppCompatActivity {
   for(int i=0;i<generatedImages.length();i++){
    JSONObject record=generatedImages.optJSONObject(i);
    if(record==null)continue;
-   View cardView=generatedImageUi().card(record,this::startGeneratedImageExport,this::fillComposerWithPrompt);
+   View cardView=generatedImageUi().card(record,this::startGeneratedImageExport,this::fillComposerWithPrompt,
+    rec->startActivity(MediaComposerActivity.convertVideoIntent(this,visibleSession,rec.optString("jobId"))));
    LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);
    lp.topMargin=dp(6);
    lp.bottomMargin=dp(6);

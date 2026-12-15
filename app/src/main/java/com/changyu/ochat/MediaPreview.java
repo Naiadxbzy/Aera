@@ -31,9 +31,16 @@ final class MediaPreview {
     private MediaPreview() {}
 
     static void show(Activity owner, File file, String mime) {
-        boolean video = mime.startsWith("video/");
+        show(owner, file, mime, null);
+    }
+
+    static void show(Activity owner, File file, String mime, Runnable onConvertToGif) {
+        String safeMime = mime == null ? "" : mime.toLowerCase(Locale.ROOT);
+        boolean video = safeMime.startsWith("video/");
+        boolean gif = !video && ("image/gif".equals(safeMime) || isGifFile(file));
         FrameLayout frame = new FrameLayout(owner);
-        PanelDialog dialog = new PanelDialog(owner, video ? "视频预览" : "图片预览", null, frame);
+        String title = video ? "视频预览" : gif ? "GIF 动图预览" : "图片预览";
+        PanelDialog dialog = new PanelDialog(owner, title, null, frame);
         if (!file.isFile()) {
             message(owner, frame, "生成文件已丢失");
             dialog.show();
@@ -49,6 +56,9 @@ final class MediaPreview {
                 message(owner, frame, "此设备无法播放该视频，可保存后使用其他播放器打开。");
                 return true;
             });
+            if (onConvertToGif != null) {
+                dialog.action(android.app.AlertDialog.BUTTON_NEUTRAL, "转为 GIF", onConvertToGif);
+            }
             dialog.setOnDismissListener(ignored -> {
                 controls.hide();
                 player.stopPlayback();
@@ -56,6 +66,33 @@ final class MediaPreview {
             dialog.show();
             player.setVideoPath(file.getAbsolutePath());
             player.start();
+        } else if (gif) {
+            ProgressBar progress = new ProgressBar(owner);
+            frame.addView(progress, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+            int maxSide = Math.min(1080, Math.max(512, owner.getResources().getDisplayMetrics().widthPixels));
+            dialog.show();
+            final GifDrawableView[] holder = new GifDrawableView[1];
+            Future<?> pending = IMAGE_DECODER.submit(() -> {
+                GifDrawableView.LoadedGif loaded = GifDrawableView.decode(file, maxSide);
+                if (Thread.currentThread().isInterrupted()) return;
+                owner.runOnUiThread(() -> {
+                    if (!dialog.isShowing() || owner.isDestroyed()) return;
+                    if (loaded == null || !loaded.isValid()) {
+                        message(owner, frame, "此设备无法播放该 GIF，可保存原文件。");
+                        return;
+                    }
+                    GifDrawableView gifView = new GifDrawableView(owner);
+                    gifView.setContentDescription("GIF 动图");
+                    gifView.bind(loaded);
+                    holder[0] = gifView;
+                    frame.removeAllViews();
+                    frame.addView(gifView, new FrameLayout.LayoutParams(-1, -1));
+                });
+            });
+            dialog.setOnDismissListener(ignored -> {
+                pending.cancel(true);
+                if (holder[0] != null) holder[0].stopAnimation();
+            });
         } else {
             ProgressBar progress = new ProgressBar(owner);
             frame.addView(progress, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
@@ -79,6 +116,18 @@ final class MediaPreview {
                 });
             });
             dialog.setOnDismissListener(ignored -> pending.cancel(true));
+        }
+    }
+
+    static boolean isGifFile(File file) {
+        if (file == null || !file.isFile() || file.length() < 6) return false;
+        byte[] header = new byte[6];
+        try (FileInputStream in = new FileInputStream(file)) {
+            if (in.read(header) < 6) return false;
+            return header[0] == 'G' && header[1] == 'I' && header[2] == 'F'
+                    && header[3] == '8' && (header[4] == '7' || header[4] == '9') && header[5] == 'a';
+        } catch (IOException ignored) {
+            return false;
         }
     }
 

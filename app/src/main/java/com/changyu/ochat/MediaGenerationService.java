@@ -35,12 +35,23 @@ public class MediaGenerationService extends Service {
     private static final int NOTICE = 4182;
     private static final int MAX_RUNNING = 2;
     private static final Map<String, Run> runs = Collections.synchronizedMap(new LinkedHashMap<>());
+    private static final Set<String> externalActive = new CopyOnWriteArraySet<>();
     private static final Set<Runnable> listeners = new CopyOnWriteArraySet<>();
     private static final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService workers = Executors.newFixedThreadPool(MAX_RUNNING);
     private final Map<String, Run> owned = new LinkedHashMap<>();
     private int lastStart;
     private boolean destroyed;
+
+    static final String OP_AI = "ai";
+    static final String OP_AI_GIF = "ai_gif";
+    static final String OP_IMAGES_TO_GIF = "images_to_gif";
+    static final String OP_IMAGES_TO_MP4 = "images_to_mp4";
+    static final String OP_VIDEO_TO_GIF = "video_to_gif";
+
+    static boolean isLocalOperation(String op) {
+        return OP_IMAGES_TO_GIF.equals(op) || OP_IMAGES_TO_MP4.equals(op) || OP_VIDEO_TO_GIF.equals(op);
+    }
 
     private static final class Run {
         final JSONObject job;
@@ -52,11 +63,16 @@ public class MediaGenerationService extends Service {
         Run(JSONObject job, JSONObject provider) {
             this.job = job;
             this.provider = provider;
-            JSONArray refs = job.optJSONArray("references");
-            this.requestKey = new JSONArray().put(job.optString("sessionId")).put(job.optString("providerId"))
-                    .put(job.optString("model")).put(job.optString("prompt")).put(job.optBoolean("video"))
-                    .put(job.optString("size")).put(job.optInt("seconds"))
-                    .put(refs == null ? 0 : refs.length()).toString();
+            String op = job.optString("operation", OP_AI);
+            if (isLocalOperation(op)) {
+                this.requestKey = new JSONArray().put(op).put(job.optString("id")).toString();
+            } else {
+                JSONArray refs = job.optJSONArray("references");
+                this.requestKey = new JSONArray().put(op).put(job.optString("sessionId")).put(job.optString("providerId"))
+                        .put(job.optString("model")).put(job.optString("prompt")).put(job.optBoolean("video"))
+                        .put(job.optString("size")).put(job.optInt("seconds"))
+                        .put(refs == null ? 0 : refs.length()).toString();
+            }
         }
     }
 
@@ -75,7 +91,16 @@ public class MediaGenerationService extends Service {
                 .digest(endpoint.getBytes(StandardCharsets.UTF_8)), android.util.Base64.NO_WRAP);
     }
 
-    static boolean active(String id) { return runs.containsKey(id); }
+    static boolean active(String id) { return runs.containsKey(id) || externalActive.contains(id); }
+
+    static void registerExternalActive(String id) {
+        if (id != null && !id.isEmpty()) externalActive.add(id);
+    }
+
+    static void unregisterExternalActive(String id) {
+        if (id != null && !id.isEmpty()) externalActive.remove(id);
+        changed();
+    }
 
     static void listen(Runnable listener) { listeners.add(listener); }
     static void unlisten(Runnable listener) { listeners.remove(listener); }
@@ -87,22 +112,26 @@ public class MediaGenerationService extends Service {
     /** Called only from a visible activity. A resumed remote ID must stay with its original endpoint. */
     static void start(Context context, JSONObject job) throws Exception {
         String id = job.getString("id");
-        JSONObject provider = provider(context, job.getString("providerId"));
-        if (provider == null) throw new IOException("供应商已删除，请重新选择供应商。");
-        if (!endpointIdentity(provider).equals(job.optString("endpoint")))
-            throw new IOException("供应商地址或协议已变更，请新建任务。");
+        String op = job.optString("operation", OP_AI);
+        JSONObject provider = null;
+        if (!isLocalOperation(op)) {
+            provider = provider(context, job.getString("providerId"));
+            if (provider == null) throw new IOException("供应商已删除，请重新选择供应商。");
+            if (!endpointIdentity(provider).equals(job.optString("endpoint")))
+                throw new IOException("供应商地址或协议已变更，请新建任务。");
+        }
         Run run = new Run(new JSONObject(job.toString()), provider);
         synchronized (runs) {
             if (runs.containsKey(id)) throw new IOException("此任务正在执行");
             for (Run current : runs.values()) {
-                if (current.requestKey.equals(run.requestKey)) throw new IOException("相同的生成任务正在执行");
+                if (current.requestKey.equals(run.requestKey)) throw new IOException("相同的制作任务正在执行");
             }
             if (runs.size() >= MAX_RUNNING) throw new IOException("已有两项任务正在执行，请在其中一项结束后提交。");
             runs.put(id, run);
         }
         MediaGenerationStore store = new MediaGenerationStore(context);
         try {
-            run.job.put("state", "running").put("detail", "等待生成");
+            run.job.put("state", "running").put("detail", isLocalOperation(op) ? "准备制作" : "等待生成");
             store.save(run.job);
             ContextCompat.startForegroundService(context, new Intent(context, MediaGenerationService.class).putExtra("id", id));
         } catch (Exception failure) {
@@ -127,7 +156,7 @@ public class MediaGenerationService extends Service {
             if (!unfinished(snapshot)) continue;
             String id = snapshot.optString("id");
             synchronized (runs) {
-                if (runs.containsKey(id)) continue;
+                if (runs.containsKey(id) || externalActive.contains(id)) continue;
                 JSONObject job = store.get(id);
                 if (job == null || !unfinished(job)) continue;
                 try {
@@ -145,8 +174,12 @@ public class MediaGenerationService extends Service {
                         job.put("state", "interrupted").put("detail", "本机任务已中断");
                     }
                     File dir = partial.getParentFile();
-                    File[] leftovers = dir == null ? null :
-                            dir.listFiles((parent, name) -> name.startsWith("media-") && name.endsWith(".part"));
+                    File[] leftovers = dir == null ? null : dir.listFiles((parent, name) ->
+                            (name.endsWith(".part") && (name.startsWith("media-")
+                                    || name.startsWith("compose-gif-")
+                                    || name.startsWith("compose-mp4-")
+                                    || name.startsWith("video-gif-")))
+                                    || "ai-video.tmp".equals(name));
                     if (leftovers != null) for (File file : leftovers) file.delete();
                     store.save(job);
                     jobs.set(i, job);
@@ -164,6 +197,7 @@ public class MediaGenerationService extends Service {
 
     private static String recoveredMime(File ready, boolean video) throws IOException {
         if (!video) {
+            if (MediaPreview.isGifFile(ready)) return "image/gif";
             android.graphics.BitmapFactory.Options probe = new android.graphics.BitmapFactory.Options();
             probe.inJustDecodeBounds = true;
             android.graphics.BitmapFactory.decodeFile(ready.getPath(), probe);
@@ -216,30 +250,73 @@ public class MediaGenerationService extends Service {
         PendingIntent action = PendingIntent.getActivity(this, NOTICE, open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         return new NotificationCompat.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_chat_notification)
-                .setContentTitle("正在生成图片或视频").setContentText("查看生成进度")
+                .setContentTitle("正在制作图片、GIF 或视频").setContentText("查看制作进度")
                 .setContentIntent(action).setOnlyAlertOnce(true).setOngoing(true).build();
     }
 
     private void execute(String id, Run run) {
         MediaGenerationStore store = new MediaGenerationStore(this);
         JSONObject job = run.job;
+        String op = job.optString("operation", OP_AI);
         try {
             if (run.cancellation.isCancelled()) throw new IOException("已停止");
             File target = store.temporaryFile(id);
-            java.util.List<MediaGenerationClient.ReferenceImage> references = store.loadReferences(id, job.optJSONArray("references"));
-            String mime = MediaGenerationClient.generate(run.provider, job.getString("model"), job.getString("prompt"),
-                    job.optBoolean("video"), job.optString("size"), job.optInt("seconds"), job.optString("remoteId"),
-                    target, references, run.cancellation, (remote, label) -> {
-                        try {
-                            boolean idChanged = remote != null && !remote.isEmpty() && !remote.equals(job.optString("remoteId"));
-                            boolean statusChanged = label != null && !label.equals(job.optString("detail"));
-                            if (!idChanged && !statusChanged) return;
-                            if (idChanged) job.put("remoteId", remote);
-                            if (statusChanged) job.put("detail", label);
-                            store.save(job);
-                            changed();
-                        } catch (JSONException e) { throw new IOException(e); }
-                    });
+            String mime;
+            MediaComposeEngine.Progress localProgress = label -> updateProgress(store, job, "", label);
+            if (OP_IMAGES_TO_GIF.equals(op)) {
+                java.util.List<File> sources = store.loadComposeImages(id, job.optJSONArray("sourceImages"));
+                MediaComposeEngine.GifOptions opts = new MediaComposeEngine.GifOptions(
+                        job.optInt("maxSide", 480),
+                        job.optInt("frameDelayMs", 300),
+                        job.optInt("loopCount", 0),
+                        job.optBoolean("coverCrop", false),
+                        job.optBoolean("dither", true),
+                        job.optInt("backgroundColor", android.graphics.Color.BLACK));
+                mime = MediaComposeEngine.composeImagesToGif(sources, target, opts, run.cancellation, localProgress);
+            } else if (OP_IMAGES_TO_MP4.equals(op)) {
+                java.util.List<File> sources = store.loadComposeImages(id, job.optJSONArray("sourceImages"));
+                MediaComposeEngine.VideoOptions opts = new MediaComposeEngine.VideoOptions(
+                        job.optInt("videoWidth", 1280),
+                        job.optInt("videoHeight", 720),
+                        job.optInt("fps", 24),
+                        job.optInt("imageDurationMs", 2000),
+                        job.optBoolean("coverCrop", true),
+                        job.optBoolean("crossfade", true),
+                        job.optInt("backgroundColor", android.graphics.Color.BLACK));
+                mime = MediaComposeEngine.composeImagesToMp4(sources, target, opts, run.cancellation, localProgress);
+            } else if (OP_VIDEO_TO_GIF.equals(op)) {
+                String sourceJobId = job.optString("sourceJobId");
+                File videoFile = !sourceJobId.isEmpty() ? store.resultFile(sourceJobId) : store.composeVideoFile(id);
+                if (!videoFile.isFile()) throw new IOException("源视频文件已不存在");
+                MediaComposeEngine.VideoToGifOptions opts = new MediaComposeEngine.VideoToGifOptions(
+                        job.optLong("startMs", 0L),
+                        job.optLong("clipDurationMs", 0L),
+                        job.optInt("fps", 10),
+                        job.optInt("maxSide", 480),
+                        job.optInt("loopCount", 0),
+                        job.optBoolean("dither", true));
+                mime = MediaComposeEngine.convertVideoToGif(this, videoFile, null, target, opts, run.cancellation, localProgress);
+            } else if (OP_AI_GIF.equals(op)) {
+                File tempVideo = new File(target.getParentFile(), "ai-video.tmp");
+                try {
+                    java.util.List<MediaGenerationClient.ReferenceImage> references = store.loadReferences(id, job.optJSONArray("references"));
+                    MediaGenerationClient.generate(run.provider, job.getString("model"), job.getString("prompt"),
+                            true, job.optString("size"), job.optInt("seconds", 4), job.optString("remoteId"),
+                            tempVideo, references, run.cancellation, (remote, label) -> updateProgress(store, job, remote, label));
+                    if (run.cancellation.isCancelled()) throw new IOException("已停止");
+                    updateProgress(store, job, "", "AI 视频已生成，正在转为 GIF 动图…");
+                    MediaComposeEngine.VideoToGifOptions gifOpts = new MediaComposeEngine.VideoToGifOptions(
+                            0L, 0L, job.optInt("fps", 10), job.optInt("maxSide", 480), 0, true);
+                    mime = MediaComposeEngine.convertVideoToGif(this, tempVideo, null, target, gifOpts, run.cancellation, localProgress);
+                } finally {
+                    if (tempVideo.exists()) tempVideo.delete();
+                }
+            } else {
+                java.util.List<MediaGenerationClient.ReferenceImage> references = store.loadReferences(id, job.optJSONArray("references"));
+                mime = MediaGenerationClient.generate(run.provider, job.getString("model"), job.getString("prompt"),
+                        job.optBoolean("video"), job.optString("size"), job.optInt("seconds"), job.optString("remoteId"),
+                        target, references, run.cancellation, (remote, label) -> updateProgress(store, job, remote, label));
+            }
             if (run.cancellation.isCancelled()) throw new IOException("已停止");
             job.put("mime", mime).put("state", "publishing").put("detail", "正在保存结果");
             store.save(job);
@@ -253,8 +330,9 @@ public class MediaGenerationService extends Service {
             } else {
                 store.discardPartial(id);
                 if (run.interrupted) recordEnd(run, "interrupted", "后台任务已中断");
-                else if (run.cancellation.isCancelled()) recordEnd(run, "stopped", "已停止接收，供应商可能仍在生成。");
-                else recordEnd(run, "failed", ApiFailure.local(failure));
+                else if (run.cancellation.isCancelled()) {
+                    recordEnd(run, "stopped", isLocalOperation(op) ? "已停止本地制作。" : "已停止接收，供应商可能仍在生成。");
+                } else recordEnd(run, "failed", ApiFailure.local(failure));
             }
         } finally {
             main.post(() -> {
@@ -268,10 +346,24 @@ public class MediaGenerationService extends Service {
         }
     }
 
+    private void updateProgress(MediaGenerationStore store, JSONObject job, String remote, String label) throws IOException {
+        try {
+            boolean idChanged = remote != null && !remote.isEmpty() && !remote.equals(job.optString("remoteId"));
+            boolean statusChanged = label != null && !label.equals(job.optString("detail"));
+            if (!idChanged && !statusChanged) return;
+            if (idChanged) job.put("remoteId", remote);
+            if (statusChanged) job.put("detail", label);
+            store.save(job);
+            changed();
+        } catch (JSONException e) {
+            throw new IOException(e);
+        }
+    }
+
     private void recordEnd(Run run, String state, String detail) {
         try {
             String safe = detail == null ? "生成失败" : detail;
-            String key = run.provider.optString("apiKey").trim();
+            String key = run.provider == null ? "" : run.provider.optString("apiKey").trim();
             if (!key.isEmpty()) safe = safe.replace(key, "••••");
             run.job.put("state", state).put("detail", safe.substring(0, Math.min(safe.length(), 1000)));
             new MediaGenerationStore(this).save(run.job);

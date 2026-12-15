@@ -7,6 +7,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Color;
 import android.graphics.Outline;
 import android.os.Handler;
 import android.os.Looper;
@@ -31,7 +32,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.function.Consumer;
 
-/** Inline generated image cards rendered inside assistant chat messages. */
+/** Inline generated media cards (images, animated GIFs, and videos) rendered inside assistant chat messages. */
 final class GeneratedImageUi implements AutoCloseable {
     private final Activity owner;
     private final ThemePalette palette;
@@ -52,6 +53,10 @@ final class GeneratedImageUi implements AutoCloseable {
     }
 
     View card(JSONObject record, Consumer<JSONObject> onSave, Consumer<String> onUsePrompt) {
+        return card(record, onSave, onUsePrompt, null);
+    }
+
+    View card(JSONObject record, Consumer<JSONObject> onSave, Consumer<String> onUsePrompt, Consumer<JSONObject> onConvertToGif) {
         LinearLayout card = new LinearLayout(owner);
         card.setTag("generated-image-card");
         card.setOrientation(LinearLayout.VERTICAL);
@@ -60,12 +65,21 @@ final class GeneratedImageUi implements AutoCloseable {
 
         String jobId = record.optString("jobId");
         String mime = record.optString("mime", "image/png");
+        boolean isVideo = mime.startsWith("video/") || ImageToolConfig.MEDIA_VIDEO.equals(record.optString("mediaType"));
+        boolean isGif = !isVideo && ("image/gif".equalsIgnoreCase(mime) || ImageToolConfig.MEDIA_GIF.equals(record.optString("mediaType")));
         File file = jobId.isEmpty() ? null : safeResultFile(jobId);
 
-        ImageStage stage = new ImageStage();
+        ImageStage stage = new ImageStage(isVideo, isGif);
         if (file != null && file.isFile()) {
-            stage.setOnClickListener(v -> MediaPreview.show(owner, file, mime));
-            load(stage, jobId, file);
+            Runnable toGif = (isVideo && onConvertToGif != null) ? () -> onConvertToGif.accept(record) : null;
+            stage.setOnClickListener(v -> MediaPreview.show(owner, file, mime, toGif));
+            if (isGif) {
+                loadGif(stage, jobId, file);
+            } else if (isVideo) {
+                loadVideoThumb(stage, jobId, file);
+            } else {
+                load(stage, jobId, file);
+            }
         } else {
             stage.missing();
         }
@@ -74,7 +88,9 @@ final class GeneratedImageUi implements AutoCloseable {
         String model = record.optString("model", "");
         String mode = ImageToolConfig.MODE_DIRECT.equals(record.optString("mode")) ? "自写提示词" : "AI 编写提示词";
         String size = record.optString("size", "");
+        String typeTag = isVideo ? "视频" : isGif ? "GIF 动图" : "";
         StringBuilder caption = new StringBuilder();
+        if (!typeTag.isEmpty()) caption.append(typeTag).append(" · ");
         if (!model.isEmpty()) caption.append(model).append(" · ");
         caption.append(mode);
         if (!size.isEmpty()) caption.append(" · ").append(size);
@@ -88,6 +104,13 @@ final class GeneratedImageUi implements AutoCloseable {
 
         TextView promptButton = chip("查看提示词", v -> showPromptDialog(record, onUsePrompt));
         actions.addView(promptButton, new LinearLayout.LayoutParams(0, dp(40), 1));
+
+        if (isVideo && file != null && file.isFile() && onConvertToGif != null) {
+            View gap = new View(owner);
+            actions.addView(gap, new LinearLayout.LayoutParams(dp(8), 1));
+            TextView gifButton = chip("转为 GIF", v -> onConvertToGif.accept(record));
+            actions.addView(gifButton, new LinearLayout.LayoutParams(0, dp(40), 1));
+        }
 
         if (file != null && file.isFile() && onSave != null) {
             View gap = new View(owner);
@@ -132,7 +155,7 @@ final class GeneratedImageUi implements AutoCloseable {
         if (!original.isEmpty() && !original.equals(prompt)) {
             content.append("\n\n原始请求：\n").append(original);
         }
-        content.append("\n\n最终生图提示词：\n").append(prompt.isEmpty() ? "（无）" : prompt);
+        content.append("\n\n最终生成提示词：\n").append(prompt.isEmpty() ? "（无）" : prompt);
 
         TextView text = UiStyle.text(owner, content.toString(), 14, palette.ink, false);
         text.setTextIsSelectable(true);
@@ -140,7 +163,7 @@ final class GeneratedImageUi implements AutoCloseable {
         ScrollView scroll = new ScrollView(owner);
         scroll.addView(text);
 
-        PanelDialog dialog = new PanelDialog(owner, "生图提示词", "", scroll).compact()
+        PanelDialog dialog = new PanelDialog(owner, "生成提示词", "", scroll).compact()
                 .action(AlertDialog.BUTTON_NEGATIVE, "关闭", null);
         if (!prompt.isEmpty()) {
             dialog.action(AlertDialog.BUTTON_NEUTRAL, "复制提示词", () -> copy(prompt));
@@ -155,7 +178,7 @@ final class GeneratedImageUi implements AutoCloseable {
         try {
             ClipboardManager clipboard = (ClipboardManager) owner.getSystemService(Context.CLIPBOARD_SERVICE);
             if (clipboard == null) throw new IllegalStateException();
-            clipboard.setPrimaryClip(ClipData.newPlainText("生图提示词", value));
+            clipboard.setPrimaryClip(ClipData.newPlainText("生成提示词", value));
             Toast.makeText(owner, "提示词已复制", Toast.LENGTH_SHORT).show();
         } catch (Exception unavailable) {
             Toast.makeText(owner, "复制失败：剪贴板不可用", Toast.LENGTH_SHORT).show();
@@ -184,6 +207,45 @@ final class GeneratedImageUi implements AutoCloseable {
         });
     }
 
+    private void loadGif(ImageStage stage, String key, File file) {
+        stage.key = key;
+        WeakReference<ImageStage> ref = new WeakReference<>(stage);
+        int maxSide = Math.min(720, Math.max(360, owner.getResources().getDisplayMetrics().widthPixels));
+        stage.work = decoder.submit(() -> {
+            GifDrawableView.LoadedGif loaded = GifDrawableView.decode(file, maxSide);
+            if (closed || Thread.currentThread().isInterrupted()) return;
+            main.post(() -> {
+                ImageStage view = ref.get();
+                if (closed || view == null || !key.equals(view.key)) return;
+                if (loaded != null && loaded.isValid()) view.showGif(loaded);
+                else view.missing();
+            });
+        });
+    }
+
+    private void loadVideoThumb(ImageStage stage, String key, File file) {
+        stage.key = key;
+        String cacheKey = "vid:" + key;
+        Bitmap cached = cache.get(cacheKey);
+        if (cached != null) {
+            stage.showBitmap(cached);
+            return;
+        }
+        WeakReference<ImageStage> ref = new WeakReference<>(stage);
+        int maxSide = Math.min(960, Math.max(480, owner.getResources().getDisplayMetrics().widthPixels));
+        stage.work = decoder.submit(() -> {
+            Bitmap thumb = MediaComposeEngine.extractVideoThumbnail(file, maxSide);
+            if (closed || Thread.currentThread().isInterrupted()) return;
+            if (thumb != null) cache.put(cacheKey, thumb);
+            main.post(() -> {
+                ImageStage view = ref.get();
+                if (closed || view == null || !key.equals(view.key)) return;
+                if (thumb != null) view.showBitmap(thumb);
+                else view.showVideoPlaceholder();
+            });
+        });
+    }
+
     private static Bitmap decode(File file, int maxSide) {
         BitmapFactory.Options options = new BitmapFactory.Options();
         options.inJustDecodeBounds = true;
@@ -208,15 +270,18 @@ final class GeneratedImageUi implements AutoCloseable {
 
     private final class ImageStage extends FrameLayout {
         final AppCompatImageView image;
+        final GifDrawableView gifView;
         final ProgressBar busy;
         final TextView unavailable;
+        final TextView badge;
         String key;
         Future<?> work;
-        Bitmap bitmap;
+        int mediaWidth;
+        int mediaHeight;
 
-        ImageStage() {
+        ImageStage(boolean isVideo, boolean isGif) {
             super(owner);
-            setContentDescription("生成的图片，点击预览");
+            setContentDescription(isVideo ? "生成的视频，点击播放" : isGif ? "生成的 GIF 动图，点击预览" : "生成的图片，点击预览");
             setBackgroundColor(palette.page);
             setClipToOutline(true);
             setOutlineProvider(new ViewOutlineProvider() {
@@ -229,19 +294,56 @@ final class GeneratedImageUi implements AutoCloseable {
             image.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
             addView(image, new LayoutParams(-1, -1));
 
+            gifView = new GifDrawableView(owner);
+            gifView.setVisibility(GONE);
+            gifView.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            addView(gifView, new LayoutParams(-1, -1));
+
             busy = new ProgressBar(owner);
             busy.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
             addView(busy, new LayoutParams(dp(24), dp(24), Gravity.CENTER));
 
-            unavailable = UiStyle.text(owner, "生成图片已删除或不可用", 13, palette.muted, false);
+            unavailable = UiStyle.text(owner, "生成文件已删除或不可用", 13, palette.muted, false);
             unavailable.setGravity(Gravity.CENTER);
             unavailable.setVisibility(GONE);
             addView(unavailable, new LayoutParams(-1, -1));
+
+            if (isVideo || isGif) {
+                badge = UiStyle.text(owner, isVideo ? "▶ 播放视频" : "GIF", 12, Color.WHITE, true);
+                badge.setPadding(dp(10), dp(4), dp(10), dp(4));
+                badge.setBackground(UiStyle.surface(owner, Color.argb(170, 0, 0, 0), 12, false));
+                LayoutParams bp = new LayoutParams(-2, -2, isVideo ? Gravity.CENTER : (Gravity.TOP | Gravity.END));
+                bp.setMargins(dp(10), dp(10), dp(10), dp(10));
+                addView(badge, bp);
+            } else {
+                badge = null;
+            }
         }
 
         void showBitmap(Bitmap value) {
-            bitmap = value;
+            mediaWidth = value.getWidth();
+            mediaHeight = value.getHeight();
+            gifView.stopAnimation();
+            gifView.setVisibility(GONE);
+            image.setVisibility(VISIBLE);
             image.setImageBitmap(value);
+            busy.setVisibility(GONE);
+            unavailable.setVisibility(GONE);
+            requestLayout();
+        }
+
+        void showGif(GifDrawableView.LoadedGif loaded) {
+            mediaWidth = loaded.width;
+            mediaHeight = loaded.height;
+            image.setVisibility(GONE);
+            gifView.setVisibility(VISIBLE);
+            gifView.bind(loaded);
+            busy.setVisibility(GONE);
+            unavailable.setVisibility(GONE);
+            requestLayout();
+        }
+
+        void showVideoPlaceholder() {
             busy.setVisibility(GONE);
             unavailable.setVisibility(GONE);
             requestLayout();
@@ -250,15 +352,16 @@ final class GeneratedImageUi implements AutoCloseable {
         void missing() {
             busy.setVisibility(GONE);
             unavailable.setVisibility(VISIBLE);
+            if (badge != null) badge.setVisibility(GONE);
         }
 
         @Override protected void onMeasure(int widthSpec, int heightSpec) {
             int width = MeasureSpec.getSize(widthSpec);
             int height;
-            if (bitmap == null) {
+            if (mediaWidth <= 0 || mediaHeight <= 0) {
                 height = dp(200);
             } else {
-                height = Math.round(width * bitmap.getHeight() / (float) bitmap.getWidth());
+                height = Math.round(width * mediaHeight / (float) mediaWidth);
                 height = Math.max(dp(120), Math.min(dp(340), height));
             }
             super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY));
@@ -266,6 +369,7 @@ final class GeneratedImageUi implements AutoCloseable {
 
         @Override protected void onDetachedFromWindow() {
             if (work != null) work.cancel(true);
+            gifView.stopAnimation();
             super.onDetachedFromWindow();
         }
     }

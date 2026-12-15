@@ -4,8 +4,8 @@ import org.json.*;
 
 /** Deliberately conservative estimate, not a tokenizer or a billing measurement. */
 final class ContextBudget {
- static final int DEFAULT_CONTEXT=128000,DEFAULT_OUTPUT=1000000;
- static final String DEFAULT_CONTEXT_TEXT="128000",DEFAULT_OUTPUT_TEXT="1000000";
+ static final int DEFAULT_CONTEXT=1000000,DEFAULT_OUTPUT=128000;
+ static final String DEFAULT_CONTEXT_TEXT="1000000",DEFAULT_OUTPUT_TEXT="128000";
  static final class Result {final JSONArray messages;final int estimatedTokens,omitted,outputTokens;Result(JSONArray m,int t,int o,int output){messages=m;estimatedTokens=t;omitted=o;outputTokens=output;}}
  static int estimate(Object value){
   if(value instanceof JSONArray){int sum=0;JSONArray a=(JSONArray)value;for(int i=0;i<a.length();i++)sum+=estimate(a.opt(i));return sum;}

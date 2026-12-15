@@ -63,9 +63,9 @@ final class MediaGenerationClient {
             if (video) {
                 if ("api.openai.com".equals(HttpUrl.get(root).host()))
                     throw new IOException("OpenAI 官方视频接口已停用，请选用支持视频生成的供应商");
-                if (!refs.isEmpty())
-                    throw new IOException("OpenAI 兼容视频接口暂不支持多张参考图，请改用图片生成或 Gemini 协议");
-                return video(http, root, model.trim(), prompt, size, seconds, resumeId, destination, progress);
+                if (refs.size() > 1)
+                    throw new IOException("OpenAI 兼容视频接口最多支持 1 张参考图，请减少参考图或改用 Gemini 协议");
+                return video(http, root, model.trim(), prompt, size, seconds, resumeId, refs, destination, progress);
             }
             JSONObject result = refs.isEmpty()
                     ? generateTextImage(http, root, model.trim(), prompt, size)
@@ -140,7 +140,8 @@ final class MediaGenerationClient {
     }
 
     private static String video(MediaHttp http, String root, String model, String prompt, String size,
-                                int seconds, String remote, File destination, Progress progress) throws Exception {
+                                int seconds, String remote, List<ReferenceImage> refs, File destination,
+                                Progress progress) throws Exception {
         String endpoint = root + "/videos";
         JSONObject job;
         if (remote == null || remote.isEmpty()) {
@@ -148,6 +149,14 @@ final class MediaGenerationClient {
                     .addFormDataPart("model", model).addFormDataPart("prompt", prompt);
             if (size != null && !size.isEmpty() && !"auto".equals(size)) form.addFormDataPart("size", size);
             if (seconds > 0) form.addFormDataPart("seconds", Integer.toString(seconds));
+            if (refs != null && !refs.isEmpty()) {
+                ReferenceImage ref = refs.get(0);
+                ref.data.validate();
+                MediaType mediaType = MediaType.parse(ref.data.mime);
+                if (mediaType == null) throw new IOException("参考图格式无效：" + ref.data.mime);
+                String filename = referenceFilename(ref.displayName, ref.data.mime, 1);
+                form.addFormDataPart("input_reference", filename, RequestBody.create(ref.data.file, mediaType));
+            }
             job = http.requestJson(endpoint, form.build());
             if (job.has("error") && !job.isNull("error")) throw new IOException(ApiFailure.provider(job));
             remote = job.optString("id");

@@ -72,14 +72,31 @@ final class ConversationMarkdown {
 
   JSONArray generatedImages=message.optJSONArray("generatedImages");
   if(generatedImages!=null&&generatedImages.length()>0){
-   out.write("\n\n**生成图片**\n");
+   boolean hasNonImage=false;
+   for(int i=0;i<generatedImages.length();i++){
+    JSONObject item=generatedImages.optJSONObject(i);
+    if(item==null)continue;
+    String itemMime=item.optString("mime","");
+    String itemType=item.optString("mediaType","");
+    if(itemMime.startsWith("video/")||"image/gif".equalsIgnoreCase(itemMime)
+     ||ImageToolConfig.MEDIA_VIDEO.equals(itemType)||ImageToolConfig.MEDIA_GIF.equals(itemType)){
+     hasNonImage=true;break;
+    }
+   }
+   out.write(hasNonImage?"\n\n**生成媒体**\n":"\n\n**生成图片**\n");
    for(int i=0;i<generatedImages.length();i++){
     JSONObject image=generatedImages.optJSONObject(i);
     if(image==null)continue;
     String imageModel=image.optString("model","");
     String imageMode=ImageToolConfig.MODE_DIRECT.equals(image.optString("mode"))?"自写提示词":"AI 编写提示词";
     String imagePrompt=image.optString("prompt","").trim();
-    out.write("\n- "+(imageModel.isEmpty()?"图片":label(imageModel))+"（"+imageMode+"）");
+    String itemMime=image.optString("mime","");
+    String itemType=image.optString("mediaType","");
+    boolean isVideo=itemMime.startsWith("video/")||ImageToolConfig.MEDIA_VIDEO.equals(itemType);
+    boolean isGif=!isVideo&&("image/gif".equalsIgnoreCase(itemMime)||ImageToolConfig.MEDIA_GIF.equals(itemType));
+    String fallbackName=isVideo?"视频":isGif?"GIF":"图片";
+    String typePrefix=isVideo?"[视频] ":isGif?"[GIF] ":"";
+    out.write("\n- "+typePrefix+(imageModel.isEmpty()?fallbackName:label(imageModel))+"（"+imageMode+"）");
     if(!imagePrompt.isEmpty())out.write("："+label(imagePrompt));
    }
   }

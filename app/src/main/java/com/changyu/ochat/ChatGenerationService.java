@@ -219,7 +219,7 @@ public final class ChatGenerationService extends Service {
    publish(run);
    resumeResponse(run);
   }else if(run.imageTool!=null&&!run.imageTool.isAiMode()){
-   run.status=run.phaseStatus="正在调用生成图片工具…";
+   run.status=run.phaseStatus="正在调用"+run.imageTool.actionLabel()+"工具…";
    persist(run,false,false);
    publish(run);
    if(networkReady(run,()->generateImage(run,run.query,"","")))generateImage(run,run.query,"","");
@@ -346,7 +346,7 @@ public final class ChatGenerationService extends Service {
   if(!networkReady(run,()->chat(run)))return;
   try{
    boolean imageAiMode=run.imageTool!=null&&run.imageTool.isAiMode();
-   JSONArray messages=imageAiMode?ImageToolPrompt.prepareHistory(run.history,run.imageTool.model,run.imageTool.size,run.referenceImages.size()):run.history;
+   JSONArray messages=imageAiMode?ImageToolPrompt.prepareHistory(run.history,run.imageTool.model,run.imageTool.size,run.referenceImages.size(),run.imageTool.mediaType):run.history;
    boolean sampling=new ModelCapabilities(run.modelId,run.protocol,run.configuredModel).sampling;double temperature=sampling?ModelStore.range(run.temperature,2):.7,top=sampling?ModelStore.range(run.topP,1):1;int max=Integer.parseInt(run.outputTokens);if(max<=0)throw new IllegalArgumentException();
    ContextBudget.Result budget=ContextBudget.trim(messages,ModelCapabilities.positive(run.configuredModel,"contextLength",ContextBudget.DEFAULT_CONTEXT),max);run.history=budget.messages;run.contextTokens=budget.estimatedTokens;run.omittedMessages+=budget.omitted;max=budget.outputTokens;
    if(new ModelCapabilities(run.modelId,run.protocol,run.configuredModel).needsBudget()&&!"default".equals(run.effort)&&!"none".equals(run.effort)&&max<=1024)throw new IllegalArgumentException("剩余上下文只能分配 "+max+" 个输出 token，此 Claude 模型开启思考至少需要 1025；请减少输入、增加模型上下文容量，或选择自动 / none");
@@ -408,7 +408,7 @@ public final class ChatGenerationService extends Service {
      if(imageAiMode){
       String raw;synchronized(run.imagePlanRaw){raw=run.imagePlanRaw.toString().trim();}
       if(("filtered".equals(result.state)||"refusal".equals(result.state))&&raw.isEmpty()){
-       finish(run,"模型拒绝生成此图片提示词，未调用生成图片工具。",false,false);
+       finish(run,"模型拒绝生成此"+run.imageTool.mediaLabel()+"提示词，未调用"+run.imageTool.actionLabel()+"工具。",false,false);
        return;
       }
       if("interrupted".equals(result.state)&&raw.isEmpty()){
@@ -476,11 +476,13 @@ public final class ChatGenerationService extends Service {
  private void generateImage(Run run,String prompt,String suggestedAspect,String replyText){
   if(!networkReady(run,()->generateImage(run,prompt,suggestedAspect,replyText)))return;
   String finalPrompt=prompt==null?"":prompt.trim();
+  String mediaLabel=run.imageTool.mediaLabel();
+  String actionLabel=run.imageTool.actionLabel();
   if(finalPrompt.isEmpty()){
-   finish(run,"生图提示词为空，请重新输入描述。",true,false);
+   finish(run,mediaLabel+"生成提示词为空，请重新输入描述。",true,false);
    return;
   }
-  status(run,"正在调用生成图片工具…");
+  status(run,"正在调用"+actionLabel+"工具…");
   run.work=worker.submit(()->{
    MediaGenerationStore store=new MediaGenerationStore(this);
    String jobId=MediaGenerationStore.newId();
@@ -490,33 +492,66 @@ public final class ChatGenerationService extends Service {
     main.post(()->{if(valid(run))finish(run,validation,true,false);});
     return;
    }
-   String finalSize=!run.imageTool.size.isEmpty()?run.imageTool.size:ImageToolConfig.mapAspectRatioForProtocol(suggestedAspect,run.imageTool.protocol);
+   boolean isVideo=run.imageTool.isVideo();
+   boolean isGif=run.imageTool.isGif();
+   boolean usesVideo=run.imageTool.usesVideoEndpoint();
+   int reqSeconds=usesVideo?(run.imageTool.seconds>0?run.imageTool.seconds:(isGif?4:0)):0;
+   String finalSize=!run.imageTool.size.isEmpty()?run.imageTool.size:ImageToolConfig.mapAspectRatioForProtocol(suggestedAspect,run.imageTool.protocol,usesVideo);
+   String toolName=isVideo?"generate_video":isGif?"generate_gif":"generate_image";
+   String operation=isGif?MediaGenerationService.OP_AI_GIF:MediaGenerationService.OP_AI;
+   java.io.File aiTempVideo=null;
    JSONObject job=new JSONObject();
+   MediaGenerationService.registerExternalActive(jobId);
    try{
     if(run.session!=null&&run.referenceImages.isEmpty())prepareReferenceImages(run);
     int refCount=run.referenceImages.size();
-    String runningDetail=refCount>0?"正在附带 "+refCount+" 张参考图生成图片…":"正在生成图片";
+    String runningDetail=refCount>0?"正在附带 "+refCount+" 张参考图"+actionLabel+"…":"正在"+actionLabel;
     if(refCount>0)main.post(()->status(run,runningDetail));
     job.put("id",jobId).put("sessionId",run.sessionId).put("createdAt",System.currentTimeMillis())
+     .put("operation",operation)
      .put("providerId",run.imageTool.providerId).put("providerName",imageProvider.optString("name",run.imageTool.providerName))
      .put("endpoint",MediaGenerationService.endpointIdentity(imageProvider))
-     .put("model",run.imageTool.model).put("prompt",finalPrompt).put("video",false)
-     .put("size",finalSize).put("seconds",0).put("referenceCount",refCount)
+     .put("model",run.imageTool.model).put("prompt",finalPrompt).put("video",isVideo)
+     .put("size",finalSize).put("seconds",reqSeconds).put("referenceCount",refCount)
      .put("state","running").put("detail",runningDetail);
     store.save(job);
-    String mime=MediaGenerationClient.generate(imageProvider,run.imageTool.model,finalPrompt,false,finalSize,0,"",
-     store.temporaryFile(jobId),run.referenceImages,run.cancel,(remote,label)->{
-      try{
-       if(remote!=null&&!remote.isEmpty())job.put("remoteId",remote);
-       if(label!=null&&!label.isEmpty()){
-        job.put("detail",label);
-        main.post(()->status(run,label));
-       }
-       store.save(job);
-      }catch(JSONException e){throw new java.io.IOException(e);}
+    String mime;
+    if(isGif){
+     aiTempVideo=new java.io.File(store.temporaryFile(jobId).getParentFile(),"ai-video.tmp");
+     MediaGenerationClient.generate(imageProvider,run.imageTool.model,finalPrompt,true,finalSize,reqSeconds,"",
+      aiTempVideo,run.referenceImages,run.cancel,(remote,label)->{
+       try{
+        if(remote!=null&&!remote.isEmpty())job.put("remoteId",remote);
+        if(label!=null&&!label.isEmpty()){
+         job.put("detail",label);
+         main.post(()->status(run,label));
+        }
+        store.save(job);
+       }catch(JSONException e){throw new java.io.IOException(e);}
+      });
+     if(!valid(run)||run.cancel.isCancelled())throw new java.io.IOException("已停止");
+     MediaComposeEngine.VideoToGifOptions gifOpts=new MediaComposeEngine.VideoToGifOptions(0,0,10,480,0,true);
+     MediaComposeEngine.convertVideoToGif(this,aiTempVideo,null,store.temporaryFile(jobId),gifOpts,run.cancel,label->{
+      job.put("detail",label);
+      store.save(job);
+      main.post(()->status(run,label));
      });
+     mime="image/gif";
+    }else{
+     mime=MediaGenerationClient.generate(imageProvider,run.imageTool.model,finalPrompt,isVideo,finalSize,reqSeconds,"",
+      store.temporaryFile(jobId),run.referenceImages,run.cancel,(remote,label)->{
+       try{
+        if(remote!=null&&!remote.isEmpty())job.put("remoteId",remote);
+        if(label!=null&&!label.isEmpty()){
+         job.put("detail",label);
+         main.post(()->status(run,label));
+        }
+        store.save(job);
+       }catch(JSONException e){throw new java.io.IOException(e);}
+      });
+    }
     if(!valid(run)||run.cancel.isCancelled())throw new java.io.IOException("已停止");
-    job.put("mime",mime).put("state","publishing").put("detail","正在保存图片");
+    job.put("mime",mime).put("state","publishing").put("detail","正在保存"+mediaLabel);
     store.save(job);
     store.finish(jobId);
     job.put("state","complete").put("detail","");
@@ -527,15 +562,17 @@ public final class ChatGenerationService extends Service {
      .put("providerId",run.imageTool.providerId)
      .put("providerName",imageProvider.optString("name",run.imageTool.providerName))
      .put("model",run.imageTool.model).put("size",finalSize);
+    if(!ImageToolConfig.MEDIA_IMAGE.equals(run.imageTool.mediaType))imageRecord.put("mediaType",run.imageTool.mediaType);
     if(refCount>0)imageRecord.put("referenceCount",refCount);
     final String refSuffix=refCount>0?" · 含 "+refCount+" 张参考图":"";
+    final String finalMime=mime;
     main.post(()->{
      if(!valid(run))return;
      run.generatedImages.put(imageRecord);
      try{
-      run.toolEvents.put(new JSONObject().put("tool","generate_image").put("status","completed")
+      run.toolEvents.put(new JSONObject().put("tool",toolName).put("status","completed")
        .put("input",run.imageTool.model+(finalSize.isEmpty()?"":" · "+finalSize)+refSuffix+"\n"+finalPrompt)
-       .put("output","图片已生成（"+mime+"）"));
+       .put("output",mediaLabel+"已生成（"+finalMime+"）"));
      }catch(JSONException ignored){}
      run.completionState="complete";
      finish(run,replyText==null?"":replyText,false,false);
@@ -553,14 +590,18 @@ public final class ChatGenerationService extends Service {
     main.post(()->{
      if(!valid(run))return;
      try{
-      run.toolEvents.put(new JSONObject().put("tool","generate_image").put("status","failed")
+      run.toolEvents.put(new JSONObject().put("tool",toolName).put("status","failed")
        .put("input",run.imageTool.model+(finalSize.isEmpty()?"":" · "+finalSize)+refSuffix+"\n"+finalPrompt)
        .put("output",detail));
      }catch(JSONException ignored){}
      if(run.cancel.isCancelled())finish(run,"",false,true);
-     else finish(run,networkFailure(run,"图片生成失败："+detail),true,false);
+     else finish(run,networkFailure(run,mediaLabel+"生成失败："+detail),true,false);
     });
    }finally{
+    MediaGenerationService.unregisterExternalActive(jobId);
+    if(aiTempVideo!=null&&aiTempVideo.exists()&&!aiTempVideo.delete()){
+     android.util.Log.w("ChatGeneration","Could not delete temp AI video: "+aiTempVideo.getName());
+    }
     run.session=null;run.prepared=Collections.emptyMap();
     if(!valid(run))run.pdfPages.close();
    }

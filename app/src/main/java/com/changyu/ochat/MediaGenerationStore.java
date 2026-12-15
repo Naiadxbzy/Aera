@@ -189,6 +189,74 @@ final class MediaGenerationStore {
         return out;
     }
 
+    File composeImageFile(String id, String fileName) throws IOException {
+        if (fileName == null || !fileName.matches("src_[0-9]{1,3}\\.img")) {
+            throw new IOException("素材图片标识无效");
+        }
+        return new File(directory(id), fileName);
+    }
+
+    File composeVideoFile(String id) {
+        return new File(directory(id), "source.vid");
+    }
+
+    org.json.JSONArray storeComposeImages(String id, List<File> sources) throws IOException {
+        org.json.JSONArray saved = new org.json.JSONArray();
+        if (sources == null || sources.isEmpty()) throw new IOException("请至少选择 1 张图片");
+        File dir = directory(id);
+        synchronized (LOCK) {
+            if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("无法建立任务目录");
+        }
+        int limit = Math.min(MediaComposeEngine.MAX_GIF_FRAMES, sources.size());
+        for (int i = 0; i < limit; i++) {
+            File src = sources.get(i);
+            if (src == null || !src.isFile()) throw new IOException("素材图片不存在");
+            String fileName = "src_" + saved.length() + ".img";
+            copyFile(src, composeImageFile(id, fileName));
+            saved.put(fileName);
+        }
+        return saved;
+    }
+
+    List<File> loadComposeImages(String id, org.json.JSONArray names) throws IOException {
+        if (names == null || names.length() == 0) throw new IOException("任务素材列表为空");
+        List<File> out = new ArrayList<>(names.length());
+        for (int i = 0; i < names.length(); i++) {
+            File file = composeImageFile(id, names.optString(i));
+            if (!file.isFile()) throw new IOException("素材图片已缺失，请重新选择");
+            out.add(file);
+        }
+        return out;
+    }
+
+    void storeComposeVideo(String id, Context context, File localFile, android.net.Uri uri) throws IOException {
+        File dir = directory(id);
+        synchronized (LOCK) {
+            if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("无法建立任务目录");
+        }
+        File target = composeVideoFile(id);
+        if (localFile != null && localFile.isFile()) {
+            copyFile(localFile, target);
+            return;
+        }
+        if (uri == null || context == null) throw new IOException("视频源文件无效");
+        try (java.io.InputStream in = context.getContentResolver().openInputStream(uri);
+             FileOutputStream out = new FileOutputStream(target)) {
+            if (in == null) throw new IOException("无法读取所选视频");
+            byte[] buffer = new byte[32768];
+            long total = 0;
+            int count;
+            while ((count = in.read(buffer)) != -1) {
+                total += count;
+                if (total > MediaHttp.VIDEO_LIMIT) throw new IOException("视频文件超过大小限制（256 MB）");
+                out.write(buffer, 0, count);
+            }
+            if (total == 0) throw new IOException("所选视频文件为空");
+        } catch (SecurityException e) {
+            throw new IOException("没有读取所选视频的权限", e);
+        }
+    }
+
     private static void copyFile(File source, File target) throws IOException {
         try (FileInputStream in = new FileInputStream(source); FileOutputStream out = new FileOutputStream(target)) {
             byte[] buffer = new byte[16384];
