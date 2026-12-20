@@ -38,8 +38,8 @@ final class FollowOutput {
    if(event.getAction()==MotionEvent.ACTION_SCROLL&&event.getAxisValue(MotionEvent.AXIS_VSCROLL)>0)detach();
    return false;
   });
-  scroll.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->changed());
-  if(scroll.getChildCount()>0)scroll.getChildAt(0).addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->changed());
+  scroll.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{if(b-t!=ob-ot||r-l!=or-ol)changed();});
+  if(scroll.getChildCount()>0)scroll.getChildAt(0).addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{if(b-t!=ob-ot||r-l!=or-ol)changed();});
  }
 
  void observeTouch(MotionEvent event,boolean inConversation){
@@ -92,7 +92,7 @@ final class FollowOutput {
   long elapsed=lastFrame==0?16:Math.max(1,Math.min(64,now-lastFrame));
   lastFrame=now;
   int step;
-  if(Math.abs(distance)>Math.max(1,scroll.getHeight())*3)step=distance;
+  if(Math.abs(distance)<=2||Math.abs(distance)>Math.max(1,scroll.getHeight())*3)step=distance;
   else step=(int)Math.copySign(Math.max(1,Math.round(Math.abs(distance)*(1-Math.exp(-elapsed/48.0)))),distance);
   scroll.scrollTo(0,scroll.getScrollY()+step);
   if(bottom()!=scroll.getScrollY())changed();

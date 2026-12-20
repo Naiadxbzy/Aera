@@ -270,12 +270,13 @@ public class MainActivity extends AppCompatActivity {
   if(session==null)return;
   String id=session.optString("id");
   hideKeyboard();
-  ChoiceDialogs.single(this,"对话操作",new String[]{"查找消息","导出为 Markdown","对话设置","图片与视频","制作 GIF / 视频"},-1,which->{
+  ChoiceDialogs.single(this,"对话操作",new String[]{"查找消息","导出为 Markdown","对话设置","Token 统计与计算","图片与视频","制作 GIF / 视频"},-1,which->{
    if(!id.equals(visibleSession))return;
    if(which==0){setAttachmentChoices(false);conversationFind.show();}
    else if(which==1)startMarkdownExport(id,"");
    else if(which==2)showConversationSettings();
-   else if(which==3)startActivity(MediaStudioActivity.intent(this,id,scoped().getString("providerId","")));
+   else if(which==3)startActivity(TokenStatsActivity.intent(this,id,TokenStatsActivity.TAB_STATS));
+   else if(which==4)startActivity(MediaStudioActivity.intent(this,id,scoped().getString("providerId","")));
    else startActivity(MediaComposerActivity.intent(this,id,MediaComposerActivity.MODE_IMAGES_TO_GIF));
   });
  }
@@ -1131,7 +1132,8 @@ public class MainActivity extends AppCompatActivity {
   historySearch.addTextChangedListener(new android.text.TextWatcher(){public void beforeTextChanged(CharSequence s,int a,int c,int d){}public void onTextChanged(CharSequence s,int a,int b,int c){if(historyBrowser!=null)historyBrowser.filter(s.toString(),showingArchived);}public void afterTextChanged(android.text.Editable e){}});
   historyBrowser=new HistoryBrowser(this,this::openSearchResult,id->{JSONObject session=MessageEdits.findSession(readSessions(),id);if(session!=null)showSessionActions(session);});
   panel.addView(historyBrowser.view(),new LinearLayout.LayoutParams(-1,0,1));
-  TextView manage=label("历史管理与备份  ›",13,muted,false);manage.setGravity(Gravity.CENTER_VERTICAL);manage.setPadding(dp(16),0,dp(16),0);manage.setOnClickListener(v->showHistoryManagement());panel.addView(manage,new LinearLayout.LayoutParams(-1,dp(48)));
+  TextView tokenEntry=label("Token 统计与计算  ›",13,muted,false);tokenEntry.setGravity(Gravity.CENTER_VERTICAL);tokenEntry.setPadding(dp(16),0,dp(16),0);tokenEntry.setOnClickListener(v->{closeHistory();startActivity(TokenStatsActivity.intent(this,prefs.getString("currentSessionId",""),TokenStatsActivity.TAB_STATS));});panel.addView(tokenEntry,new LinearLayout.LayoutParams(-1,dp(44)));
+  TextView manage=label("历史管理与备份  ›",13,muted,false);manage.setGravity(Gravity.CENTER_VERTICAL);manage.setPadding(dp(16),0,dp(16),0);manage.setOnClickListener(v->showHistoryManagement());panel.addView(manage,new LinearLayout.LayoutParams(-1,dp(44)));
   TextView settings=label("设置  ›",15,ink,true);settings.setContentDescription("打开设置");settings.setGravity(Gravity.CENTER_VERTICAL);
   settings.setPadding(dp(16),0,dp(16),0);settings.setOnClickListener(v->{closeHistory();startActivity(new Intent(this,SettingsHomeActivity.class));});
   UiStyle.clickable(settings,card,18);panel.addView(settings,new LinearLayout.LayoutParams(-1,dp(52)));return panel;
@@ -1454,7 +1456,39 @@ public class MainActivity extends AppCompatActivity {
  private void bindCompletion(LinearLayout row,String sessionId,JSONObject message){
   TextView metadata=row.findViewWithTag("message-metadata");if(metadata==null)return;String state=message.optString("completionState",message.optBoolean("interrupted")?"interrupted":"complete"),note=message.optString("searchNote");
   if(row.findViewWithTag("search-heading")!=null)note="";
-  boolean omitted=message.optInt("omittedMessages")>0;metadata.setVisibility(state.equals("complete")&&note.isEmpty()&&!omitted?View.GONE:View.VISIBLE);metadata.setText((state.equals("complete")?"":new GenerationResult(state,message.optString("finishReason"),message.optJSONObject("usage")).label())+(note.isEmpty()?"":" · "+note));metadata.setTextColor(muted);if(state.equals("complete")&&omitted){metadata.setText("本次已省略较早的上下文 · 查看详情  ›");metadata.setMinHeight(dp(44));metadata.setOnClickListener(v->showMessageDetails(message));}
+  boolean omitted=message.optInt("omittedMessages")>0;
+  JSONObject usage=message.optJSONObject("usage");
+  boolean hasUsage=usage!=null&&usage.has("input")&&usage.has("output");
+  String tokenSummary="";
+  if(hasUsage){
+   long in=usage.optLong("input"),out=usage.optLong("output");
+   tokenSummary="输入 "+TokenStats.formatCompact(in)+" · 输出 "+TokenStats.formatCompact(out)+" token";
+  }
+  metadata.setOnClickListener(null);
+  metadata.setMinHeight(0);
+  if(state.equals("complete")&&note.isEmpty()&&!omitted){
+   if(tokenSummary.isEmpty()){
+    metadata.setVisibility(View.GONE);
+   }else{
+    metadata.setVisibility(View.VISIBLE);
+    metadata.setTextColor(muted);
+    metadata.setText(tokenSummary);
+    metadata.setOnClickListener(v->showMessageDetails(message));
+   }
+   return;
+  }
+  metadata.setVisibility(View.VISIBLE);
+  String base=(state.equals("complete")?"":new GenerationResult(state,message.optString("finishReason"),usage).label())+(note.isEmpty()?"":" · "+note);
+  metadata.setText(base);
+  metadata.setTextColor(muted);
+  if(state.equals("complete")&&omitted){
+   metadata.setText("本次已省略较早的上下文"+(tokenSummary.isEmpty()?"":" · "+tokenSummary)+" · 查看详情  ›");
+   metadata.setMinHeight(dp(44));
+   metadata.setOnClickListener(v->showMessageDetails(message));
+  }else if(state.equals("complete")&&!tokenSummary.isEmpty()){
+   metadata.setText(base+" · "+tokenSummary);
+   metadata.setOnClickListener(v->showMessageDetails(message));
+  }
   if(state.equals("truncated")||state.equals("interrupted")||state.equals("incomplete")){
    metadata.setMinHeight(dp(44));metadata.setText(metadata.getText()+"  ›");metadata.setOnClickListener(v->continueReply(sessionId,message.optString("id")));
   }
@@ -1632,11 +1666,19 @@ public class MainActivity extends AppCompatActivity {
  }
  private String usageText(JSONObject message){
   JSONObject usage=message.optJSONObject("usage");StringBuilder text=new StringBuilder();
-  if(usage!=null&&usage.has("input")&&usage.has("output")){text.append("服务端用量：输入 ").append(usage.optLong("input")).append(" / 输出 ").append(usage.optLong("output")).append(" token");
-   if(usage.has("cached"))text.append("\n其中缓存读取 ").append(usage.optLong("cached"));if(usage.has("reasoning"))text.append("\n其中思考 ").append(usage.optLong("reasoning"));
-   JSONObject prices=message.optJSONObject("pricing");if(prices!=null)try{String in=prices.optString("inputPrice"),out=prices.optString("outputPrice");if(!in.isEmpty()&&!out.isEmpty()){double cost=(usage.optLong("input")*Double.parseDouble(in)+usage.optLong("output")*Double.parseDouble(out))/1000000d;text.append("\n按配置单价估算：").append(String.format(Locale.ROOT,"%.6f",cost)).append(" ").append(prices.optString("currency","USD")).append("\n未计工具费用、缓存折扣等，以供应商账单为准。");}}catch(Exception ignored){}
-  }else text.append("供应商未返回完整用量");
-  if(message.has("estimatedInputTokens"))text.append("\n发送上下文估算：").append(message.optInt("estimatedInputTokens")).append(" token（非精确分词）");
+  if(usage!=null&&usage.has("input")&&usage.has("output")){
+   long in=usage.optLong("input"),out=usage.optLong("output");
+   text.append("服务端用量：输入 ").append(TokenStats.formatExact(in)).append(" / 输出 ").append(TokenStats.formatExact(out)).append(" / 总计 ").append(TokenStats.formatExact(in+out)).append(" token");
+   if(usage.has("cached"))text.append("\n其中缓存读取 ").append(TokenStats.formatExact(usage.optLong("cached")));
+   if(usage.has("cacheWrite"))text.append("\n其中缓存写入 ").append(TokenStats.formatExact(usage.optLong("cacheWrite")));
+   if(usage.has("reasoning"))text.append("\n其中思考 ").append(TokenStats.formatExact(usage.optLong("reasoning")));
+   JSONObject prices=message.optJSONObject("pricing");if(prices!=null)try{String inP=prices.optString("inputPrice"),outP=prices.optString("outputPrice");if(!inP.isEmpty()&&!outP.isEmpty()){double cost=(in*Double.parseDouble(inP)+out*Double.parseDouble(outP))/1000000d;text.append("\n按配置单价估算：").append(String.format(Locale.ROOT,"%.6f",cost)).append(" ").append(prices.optString("currency","USD")).append("\n未计工具费用、缓存折扣等，以供应商账单为准。");}}catch(Exception ignored){}
+  }else{
+   text.append("供应商未返回完整用量");
+   long estOut=TokenStats.estimateMessageOutputTokens(message.optString("text",""),message.optString("reasoningContent",""));
+   if(estOut>0)text.append("\n本次输出估算：").append(TokenStats.formatExact(estOut)).append(" token（非精确分词）");
+  }
+  if(message.has("estimatedInputTokens"))text.append("\n发送上下文估算：").append(TokenStats.formatExact(message.optInt("estimatedInputTokens"))).append(" token（非精确分词）");
   if(message.optInt("omittedMessages")>0)text.append("\n本次省略较早的 ").append(message.optInt("omittedMessages")).append(" 条消息，原历史仍保留。");return text.toString();
  }
  private void showMessageDetails(JSONObject message){
@@ -1660,10 +1702,23 @@ public class MainActivity extends AppCompatActivity {
   dialog.show();
  }
  private void showSessionDetails(JSONObject session){
-  JSONArray messages=session.optJSONArray("messages");long input=0,output=0;int measured=0,answers=0;
-  for(int i=0;messages!=null&&i<messages.length();i++){JSONObject m=messages.optJSONObject(i);if(m==null||m.optBoolean("user"))continue;answers++;JSONObject u=m.optJSONObject("usage");if(u!=null&&u.has("input")&&u.has("output")){input+=u.optLong("input");output+=u.optLong("output");measured++;}}
-  TextView text=label("共 "+(messages==null?0:messages.length())+" 条消息\n已有用量的回复："+measured+" / "+answers+"\n服务端输入累计："+input+" token\n服务端输出累计："+output+" token\n\n费用可在消息详情按模型单价估算，未返回用量的回复不计入。",14,ink,false);
-  new PanelDialog(this,"对话用量",session.optString("title"),text).compact().action(AlertDialog.BUTTON_POSITIVE,"完成",null).show();
+  JSONArray messages=session.optJSONArray("messages");
+  TokenStats.Summary sum=TokenStats.aggregateSession(session);
+  StringBuilder info=new StringBuilder();
+  info.append("共 ").append(messages==null?0:messages.length()).append(" 条消息 · ").append(sum.calls).append(" 次助手回复")
+   .append("\n精确统计：").append(sum.measuredCalls).append(" 次 · 本地估算：").append(sum.estimatedCalls).append(" 次")
+   .append("\n\n累计总计：").append(TokenStats.formatExact(sum.total)).append(" token")
+   .append("\n输入累计：").append(TokenStats.formatExact(sum.input)).append(" token")
+   .append("\n输出累计：").append(TokenStats.formatExact(sum.output)).append(" token");
+  if(sum.cached>0)info.append("\n缓存读取：").append(TokenStats.formatExact(sum.cached)).append(" token（命中率 ").append(String.format(Locale.ROOT,"%.0f%%",sum.cacheHitRate())).append("）");
+  if(sum.reasoning>0)info.append("\n思考链累计：").append(TokenStats.formatExact(sum.reasoning)).append(" token");
+  if(!sum.costs.isEmpty())info.append("\n估算费用：").append(TokenStats.formatCosts(sum.costs));
+  info.append("\n\n优先采用服务端返回的精确用量；未返回用量的回复按本地规则估算，费用仅供参考。");
+  TextView text=label(info.toString(),14,ink,false);
+  String sid=session.optString("id","");
+  new PanelDialog(this,"对话用量",session.optString("title"),text).compact()
+   .action(AlertDialog.BUTTON_NEUTRAL,"全部统计与计算器",()->startActivity(TokenStatsActivity.intent(this,sid,TokenStatsActivity.TAB_STATS)))
+   .action(AlertDialog.BUTTON_POSITIVE,"完成",null).show();
  }
  private void showHistoryManagement(){
   String[] options={showingArchived?"查看普通对话":"查看归档对话","批量归档","批量删除","导出完整备份","导入备份"};

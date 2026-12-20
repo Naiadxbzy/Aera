@@ -28,7 +28,7 @@ final class ReasoningView extends LinearLayout {
   this.streaming=streaming;
   this.text=text==null?"":text;
   title=thinking?"正在思考":interrupted?"思考已中断":summary?"思考摘要":"思考过程";
-  setVisibility(this.text.isEmpty()?GONE:VISIBLE);setExpanded(expanded);
+  setVisibility(this.text.trim().isEmpty()?GONE:VISIBLE);setExpanded(expanded);
  }
  private void setExpanded(boolean value){
   expanded=value;

@@ -37,6 +37,7 @@ public class SettingsHomeActivity extends AppCompatActivity {
                 ()->startActivity(MediaStudioActivity.intent(this,"",prefs.getString("providerId",""))),
                 ()->startActivity(MediaComposerActivity.intent(this,"",MediaComposerActivity.MODE_IMAGES_TO_GIF))));
         addCard(body,"本地制作 GIF 与视频","多图合成 GIF、多图合成 MP4、视频转 GIF",v->startActivity(MediaComposerActivity.intent(this,"",MediaComposerActivity.MODE_IMAGES_TO_GIF)));
+        addCard(body,"Token 用量统计与计算",TokenStatsStore.briefSummary(this,prefs),v->startActivity(TokenStatsActivity.intent(this,"",TokenStatsActivity.TAB_STATS)));
         addCard(body,"后台连接",BackgroundProtection.summary(this),v->startActivity(new Intent(this,BackgroundSettingsActivity.class)));
         addCard(body,"主题设置",themeSummary(),v->open("theme"));
         addCard(body,"话题命名模型",prefs.getBoolean("topicEnabled",false)?topicSummary():"未启用",v->open("topic"));

@@ -8,7 +8,11 @@ final class ReasoningRequest {
  private static boolean automatic(String value){return value==null||value.isEmpty()||"default".equals(value);}
  static void chat(JSONObject body,ModelCapabilities caps,String effort,int max)throws JSONException{
   String value=caps.normalize(effort);if(automatic(value))return;
-  if(caps.control.equals(ModelCapabilities.TOGGLE)){thinking(body,value);return;}
+  if(caps.control.equals(ModelCapabilities.TOGGLE)){
+   if(caps.family.equals("qwen"))body.put("enable_thinking",!value.equals("none"));
+   else thinking(body,value);
+   return;
+  }
   if(caps.family.equals("deepseek")||caps.family.equals("glm")){
    thinking(body,value);if(!value.equals("none")&&!value.equals("enabled"))body.put("reasoning_effort",value);return;
   }
@@ -37,7 +41,7 @@ final class ReasoningRequest {
  static void gemini(JSONObject config,ModelCapabilities caps,String effort)throws JSONException{
   String value=caps.normalize(effort);boolean known=caps.control.equals(ModelCapabilities.GEMINI_BUDGET)||caps.control.equals(ModelCapabilities.GEMINI_LEVEL);
   if(automatic(value)&&!known)return;
-  JSONObject thinking=new JSONObject();if(known&&!value.equals("none"))thinking.put("includeThoughts",true);
+  JSONObject thinking=new JSONObject();if((known||caps.custom)&&!value.equals("none"))thinking.put("includeThoughts",true);
   if(automatic(value)){config.put("thinkingConfig",thinking);return;}
   if(caps.control.equals(ModelCapabilities.GEMINI_BUDGET)){
    int budget=value.equals("none")?0:value.equals("low")||value.equals("minimal")?1024:value.equals("medium")?8192:24576;

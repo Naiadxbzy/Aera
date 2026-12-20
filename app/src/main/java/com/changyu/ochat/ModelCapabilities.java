@@ -37,7 +37,7 @@ final class ModelCapabilities {
   }else if(n.startsWith("deepseek-")){
    f="deepseek";sample=false;
    if(n.contains("v4")||n.equals("deepseek-flash")||n.equals("deepseek-pro")){mode=EFFORT;levels="none,low,high,max";}
-   else if(n.contains("v3.1")||n.contains("v3.2")||n.contains("v3-1")||n.contains("v3-2")){mode=TOGGLE;levels="none,enabled";}
+   else if(n.contains("v3.1")||n.contains("v3.2")||n.contains("v3-1")||n.contains("v3-2")||n.equals("deepseek-chat")||n.equals("deepseek-v3")||n.startsWith("deepseek-v3-")){mode=TOGGLE;levels="none,enabled";}
   }else if(n.startsWith("gemini-")){
    f="gemini";double v=version(n,"gemini-");
    if(!n.contains("live")&&!n.contains("embedding")){
@@ -62,6 +62,11 @@ final class ModelCapabilities {
    if(v>=5.3){mode=EFFORT;levels="low,high,max";}
    else if(v>=5.2){mode=EFFORT;levels="none,high,max";}
    else if(v>=4.5){mode=TOGGLE;levels="none,enabled";}
+  }else if(n.startsWith("qwen")||n.startsWith("qwq")){
+   f="qwen";
+   if((n.startsWith("qwen3")||n.startsWith("qwen-3"))&&!n.contains("instruct")&&!n.contains("coder")&&!n.contains("embedding")&&!n.contains("rerank")&&!n.contains("tts")&&!n.contains("asr")&&!n.contains("thinking")){
+    mode=TOGGLE;levels="none,enabled";
+   }
   }
   family=f;control=mode;
   custom="custom".equals(configured.optString("capabilityMode"))||(f.equals("unknown")&&configured.has("reasoningLevels"));
@@ -78,8 +83,16 @@ final class ModelCapabilities {
  static String canonical(String id){
   String n=id==null?"":id.trim().toLowerCase(Locale.ROOT);
   // Provider prefixes, ModelScope/Hugging Face namespaces and router names are common.
-  Matcher m=Pattern.compile("(?:^|[/\\s:])((?:gpt-|claude-|deepseek-|gemini-|grok-|gork-|kimi-|glm-|moonshot-|o[134](?:-|$)).*)").matcher(n);
-  if(m.find())n=m.group(1);n=n.replaceFirst(":(?:free|online|nitro)$","");
+  Pattern p=Pattern.compile("(?:^|[/\\s:])((?:gpt-|claude-|deepseek-|gemini-|grok-|gork-|kimi-|glm-|moonshot-|qwen|qwq|o[134](?:-|$)).*)");
+  int slash=n.lastIndexOf('/');
+  String candidate=slash>=0?n.substring(slash+1):n;
+  Matcher m=p.matcher(candidate);
+  if(m.find())n=m.group(1);
+  else{
+   Matcher full=p.matcher(n);
+   if(full.find())n=full.group(1);
+  }
+  n=n.replaceFirst(":(?:free|online|nitro)$","");
   return n;
  }
  private static double version(String n,String prefix){Matcher m=Pattern.compile(Pattern.quote(prefix)+"(\\d+)(?:[.-](\\d+))?").matcher(n);if(!m.find())return 0;int major=Integer.parseInt(m.group(1));String minor=m.group(2);return major+(minor==null||minor.length()>2?0:Integer.parseInt(minor)/Math.pow(10,minor.length()));}

@@ -687,6 +687,7 @@ public final class ChatGenerationService extends Service {
     JSONArray messages=session.optJSONArray("messages");
     if(messages!=null&&MessageEdits.indexOf(messages,run.id)<0&&(!run.stopped||run.error||!answer.isEmpty()||!thought.isEmpty()||run.generatedImages.length()>0)){
      messages.put(message);
+     TokenStatsStore.recordMessage(this,run.sessionId,message);
     }
     session.put("updatedAt",System.currentTimeMillis());
     ConversationBranches.sync(session);

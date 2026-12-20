@@ -23,10 +23,12 @@ final class GenerationResult {
   if(input>=0)u.put("input",input);if(output>=0)u.put("output",output);
   JSONObject in=raw.optJSONObject("input_tokens_details");if(in==null)in=raw.optJSONObject("prompt_tokens_details");
   JSONObject out=raw.optJSONObject("output_tokens_details");if(out==null)out=raw.optJSONObject("completion_tokens_details");
-  long cached=in==null?raw.optLong("cache_read_input_tokens",raw.optLong("cachedContentTokenCount",-1)):in.optLong("cached_tokens",-1);
+  long cached=in==null?-1:in.optLong("cached_tokens",-1);
+  if(cached<0)cached=raw.optLong("cache_read_input_tokens",raw.optLong("prompt_cache_hit_tokens",raw.optLong("cachedContentTokenCount",-1)));
+  long cacheWrite=raw.optLong("cache_creation_input_tokens",-1);
   long thinking=out==null?raw.optLong("thoughtsTokenCount",-1):out.optLong("reasoning_tokens",-1);
   if(raw.has("candidatesTokenCount")&&output>=0&&thinking>0)u.put("output",output+thinking);
-  if(cached>=0)u.put("cached",cached);if(thinking>=0)u.put("reasoning",thinking);return u;
+  if(cached>=0)u.put("cached",cached);if(cacheWrite>0)u.put("cacheWrite",cacheWrite);if(thinking>=0)u.put("reasoning",thinking);return u;
  }
  static void merge(JSONObject target,JSONObject from)throws JSONException{java.util.Iterator<String> keys=from.keys();while(keys.hasNext()){String k=keys.next();target.put(k,from.get(k));}}
 }

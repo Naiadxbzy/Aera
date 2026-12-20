@@ -117,18 +117,27 @@ public class ChatApiClient {
  }
 
  private static final class TextLimit {
-  private final java.util.function.Consumer<String> sink;
+  private final java.util.function.Consumer<String> sink,snapshot;
   private boolean received;
   private int length;
-  TextLimit(java.util.function.Consumer<String> sink){this.sink=sink;}
+  TextLimit(java.util.function.Consumer<String> sink,java.util.function.Consumer<String> snapshot){this.sink=sink;this.snapshot=snapshot;}
   void append(String text){
-   if(text.isEmpty())return;
+   if(text==null||text.isEmpty())return;
    if(length+text.length()>SseReader.MAX_TEXT){
     throw new IllegalArgumentException("response_limit：回复超过本机可显示的大小，已保留收到的内容。");
    }
    length+=text.length();
    received=true;
    sink.accept(text);
+  }
+  void replace(String text){
+   String safe=text==null?"":text;
+   if(safe.length()>SseReader.MAX_TEXT){
+    throw new IllegalArgumentException("response_limit：回复超过本机可显示的大小，已保留收到的内容。");
+   }
+   length=safe.length();
+   received=!safe.isEmpty();
+   snapshot.accept(safe);
   }
  }
 
@@ -141,8 +150,9 @@ public class ChatApiClient {
   String reason="";
   ResponseStream state=recovery==null?new ResponseStream():recovery.stream;
   NativeToolState nativeTools=recovery==null?new NativeToolState():recovery.tools;
-  TextLimit answer=new TextLimit(cb::onDelta),thinking=new TextLimit(cb::onReasoning);
-  ReasoningText.Tags tagged=new ReasoningText.Tags(answer::append,thinking::append);
+  TextLimit answer=new TextLimit(cb::onDelta,cb::onSnapshot),thinking=new TextLimit(cb::onReasoning,cb::onReasoningSnapshot);
+  ReasoningText.Tags tagged=new ReasoningText.Tags(answer::append,thinking::append,answer::replace,thinking::replace,()->thinking.received);
+  Map<Integer,String> anthropicBlocks=new HashMap<>();
   JSONObject usage=recovery==null?new JSONObject():recovery.usage;
   boolean terminal=false;
   String searchStatus="";
@@ -162,7 +172,8 @@ public class ChatApiClient {
     break;
    }
    JSONObject value=frame.data;
-   String type=value.optString("type",frame.type);
+   String type=ReasoningText.nonNullString(value,"type");
+   if(type.isEmpty())type=frame.type;
    if("keepalive".equals(type)||recovery!=null&&!recovery.acceptEvent(type,value))continue;
    if(ApiFailure.isProviderError(value,type))throw new IOException(ApiFailure.provider(value));
    nativeTools.observe(protocol,type,value,cb);
@@ -198,21 +209,44 @@ public class ChatApiClient {
     if(message!=null)GenerationResult.merge(usage,GenerationResult.usage(message.optJSONObject("usage")));
     GenerationResult.merge(usage,GenerationResult.usage(value.optJSONObject("usage")));
     JSONObject delta=value.optJSONObject("delta"),initial=value.optJSONObject("content_block");
+    int blockIndex=value.optInt("index",-1);
     if(type.equals("content_block_start")&&initial!=null){
-     if("thinking".equals(initial.optString("type")))thinking.append(initial.optString("thinking"));
-     if("text".equals(initial.optString("type")))answer.append(initial.optString("text"));
+     String blockType=ReasoningText.nonNullString(initial,"type").toLowerCase(Locale.ROOT);
+     if(blockIndex>=0&&!blockType.isEmpty())anthropicBlocks.put(blockIndex,blockType);
+     if("thinking".equals(blockType)||"reasoning".equals(blockType)){
+      String t=ReasoningText.delta(initial);
+      if(t.isEmpty())t=ReasoningText.nonNullString(initial,"text");
+      thinking.append(t);
+     }else if("text".equals(blockType)){
+      tagged.append(ReasoningText.nonNullString(initial,"text"));
+     }
     }
     if(type.equals("content_block_delta")&&delta!=null){
-     answer.append(delta.optString("text"));
-     thinking.append(delta.optString("thinking"));
+     String deltaType=ReasoningText.nonNullString(delta,"type").toLowerCase(Locale.ROOT);
+     String blockType=blockIndex>=0?anthropicBlocks.getOrDefault(blockIndex,""):"";
+     boolean opaque="signature_delta".equals(deltaType)||"input_json_delta".equals(deltaType)||"redacted_thinking".equals(blockType);
+     if(!opaque){
+      if("thinking_delta".equals(deltaType)||"reasoning_delta".equals(deltaType)||"thinking".equals(blockType)||"reasoning".equals(blockType)){
+       String t=ReasoningText.delta(delta);
+       if(t.isEmpty())t=ReasoningText.nonNullString(delta,"text");
+       thinking.append(t);
+      }else{
+       thinking.append(ReasoningText.delta(delta));
+       tagged.append(ReasoningText.nonNullString(delta,"text"));
+      }
+     }
     }
-    if(type.equals("message_delta")&&delta!=null)reason=delta.optString("stop_reason",reason);
+    if(type.equals("content_block_stop")&&blockIndex>=0)anthropicBlocks.remove(blockIndex);
+    if(type.equals("message_delta")&&delta!=null){
+     String stopReason=ReasoningText.nonNullString(delta,"stop_reason");
+     if(!stopReason.isEmpty())reason=stopReason;
+    }
     if(type.equals("message_stop")){terminal=true;break;}
    }else if(GEMINI.equals(protocol)){
     GenerationResult.merge(usage,GenerationResult.usage(value.optJSONObject("usageMetadata")));
     JSONArray candidates=value.optJSONArray("candidates");
     JSONObject first=candidates==null?null:candidates.optJSONObject(0),feedback=value.optJSONObject("promptFeedback");
-    if(feedback!=null&&!feedback.optString("blockReason").isEmpty()){
+    if(feedback!=null&&!ReasoningText.nonNullString(feedback,"blockReason").isEmpty()){
      reason="blocked";terminal=true;break;
     }
     if(first!=null){
@@ -220,34 +254,60 @@ public class ChatApiClient {
      JSONArray parts=content==null?null:content.optJSONArray("parts");
      for(int i=0;parts!=null&&i<parts.length();i++){
       JSONObject part=parts.optJSONObject(i);
-      if(part!=null)(part.optBoolean("thought")?thinking:answer).append(part.optString("text"));
+      if(part==null)continue;
+      Object thoughtField=part.opt("thought");
+      String partText=ReasoningText.nonNullString(part,"text");
+      if(thoughtField instanceof String&&!((String)thoughtField).isEmpty()){
+       thinking.append((String)thoughtField);
+       if(!partText.isEmpty())tagged.append(partText);
+      }else if(Boolean.TRUE.equals(thoughtField)){
+       thinking.append(partText);
+      }else{
+       tagged.append(partText);
+      }
      }
-     if(!first.isNull("finishReason")&&!first.optString("finishReason").isEmpty()){
-      reason=first.optString("finishReason");terminal=true;
+     String finishReason=ReasoningText.nonNullString(first,"finishReason");
+     if(!finishReason.isEmpty()){
+      reason=finishReason;terminal=true;
      }
     }
    }else{
     GenerationResult.merge(usage,GenerationResult.usage(value.optJSONObject("usage")));
+    JSONObject xGroq=value.optJSONObject("x_groq");
+    if(xGroq!=null)GenerationResult.merge(usage,GenerationResult.usage(xGroq.optJSONObject("usage")));
     JSONArray choices=value.optJSONArray("choices");
-    JSONObject choice=choices==null?null:choices.optJSONObject(0),delta=choice==null?null:choice.optJSONObject("delta");
+    JSONObject choice=choices==null?null:choices.optJSONObject(0);
+    JSONObject delta=choice==null?null:choice.optJSONObject("delta");
+    if(delta==null&&choice!=null)delta=choice.optJSONObject("message");
+    if(delta==null&&choices==null)delta=value.optJSONObject("message");
     if(delta!=null){
      if(ChatResponseParser.hasRefusal(delta)){
       reason="refusal";terminal=true;
       answer.append(ChatResponseParser.text(delta.opt("refusal")));
      }
-     thinking.append(ReasoningText.delta(delta));
+     String thoughtChunk=ReasoningText.delta(delta);
+     if(thoughtChunk.isEmpty())thoughtChunk=ReasoningText.contentReasoning(delta.opt("content"));
+     if(thoughtChunk.isEmpty()&&choice!=null)thoughtChunk=ReasoningText.delta(choice);
+     thinking.append(thoughtChunk);
      tagged.append(ChatResponseParser.text(delta.opt("content")));
+    }else if(choice!=null){
+     thinking.append(ReasoningText.delta(choice));
+    }else{
+     thinking.append(ReasoningText.delta(value));
     }
-    if(choice!=null&&!choice.isNull("finish_reason")&&!choice.optString("finish_reason").isEmpty()){
-     if(!"refusal".equals(reason))reason=choice.optString("finish_reason");
-     terminal=true;
+    if(choice!=null){
+     String finishReason=ReasoningText.nonNullString(choice,"finish_reason");
+     if(!finishReason.isEmpty()){
+      if(!"refusal".equals(reason))reason=finishReason;
+      terminal=true;
+     }
     }
    }
   }
   if(cancelled())return null;
   if(recovery!=null&&!terminal)throw new ResumableResponses.ConnectionLost();
   if(ANTHROPIC.equals(protocol)&&terminal&&"pause_turn".equals(reason))return nativeTools.paused(usage);
-  if(CHAT_COMPLETIONS.equals(protocol))tagged.finish();
+  if(!RESPONSES.equals(protocol))tagged.finish();
   boolean hasText=answer.received||state.hasText(),hasThought=thinking.received||state.hasReasoning();
   if(!hasText&&!nativeTools.fallback().isEmpty()){
    answer.append(nativeTools.fallback());

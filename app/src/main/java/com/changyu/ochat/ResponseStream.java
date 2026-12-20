@@ -6,6 +6,7 @@ import java.util.*;
 
 /** Provider part order is canonical. Ordinary tail deltas never rebuild the full answer. */
 final class ResponseStream {
+ private static final int REASONING_TEXT_OFFSET=1_000_000;
  private final Parts answer=new Parts(""),thought=new Parts("\n\n");
  private final Map<String,Integer> items=new HashMap<>();
  private final Set<Long> sequences=new HashSet<>();
@@ -20,7 +21,8 @@ final class ResponseStream {
 
  void accept(String event,JSONObject data)throws Exception{
   answerDelta="";thoughtDelta="";answerReplaced=false;thoughtReplaced=false;
-  String type=data.optString("type",event==null?"":event);
+  String type=ReasoningText.nonNullString(data,"type");
+  if(type.isEmpty())type=event==null?"":event;
   if(data.has("sequence_number")){
    long sequence=data.optLong("sequence_number",-1);
    if(sequence>=0&&!sequences.add(sequence))return;
@@ -33,49 +35,81 @@ final class ResponseStream {
    searchStatus=toolStatus(type.substring("response.web_search_call.".length()));
   }
   JSONObject item=data.optJSONObject("item");
-  if(item!=null&&"web_search_call".equals(item.optString("type"))){
+  if(item!=null&&"web_search_call".equals(ReasoningText.nonNullString(item,"type"))){
    searchCalled=true;
-   searchStatus=toolStatus(item.optString("status"));
+   searchStatus=toolStatus(ReasoningText.nonNullString(item,"status"));
   }
   JSONObject response=data.optJSONObject("response");
   if(response!=null)inspectSearch(response);
   if("error".equals(type)||"response.failed".equals(type))throw new IOException(ApiFailure.provider(data));
   if(type.startsWith("response.refusal."))throw new IOException("refusal：模型拒绝回答");
 
-  String id=data.optString("item_id",item==null?"":item.optString("id"));
+  String id=ReasoningText.nonNullString(data,"item_id");
+  if(id.isEmpty()&&item!=null)id=ReasoningText.nonNullString(item,"id");
   int output=data.optInt("output_index",items.getOrDefault(id,0));
   if(!id.isEmpty()){
    if(items.size()>=4096&&!items.containsKey(id))throw SseReader.malformed("条目数量超过限制");
    items.put(id,output);
   }
-  long contentKey=key(output,data.optInt("content_index",0));
+  int contentIndex=data.optInt("content_index",0);
+  long contentKey=key(output,contentIndex);
   long summaryKey=key(output,data.optInt("summary_index",0));
+  long reasoningContentKey=key(output,REASONING_TEXT_OFFSET+contentIndex);
   switch(type){
    case "response.output_text.delta":
-    answerDelta=answer.append(contentKey,data.optString("delta"));
+    answerDelta=answer.append(contentKey,ReasoningText.nonNullString(data,"delta"));
     answerReplaced=answerDelta==null;
     break;
-   case "response.output_text.done":
-    if(!data.optString("text").isEmpty())answerReplaced=answer.replace(contentKey,data.optString("text"));
+   case "response.output_text.done":{
+    String text=ReasoningText.nonNullString(data,"text");
+    if(!text.isEmpty())answerReplaced=answer.replace(contentKey,text);
     break;
-   case "response.content_part.done":
+   }
+   case "response.content_part.added":
+   case "response.content_part.done":{
     JSONObject part=data.optJSONObject("part");
-    if(part!=null&&"output_text".equals(part.optString("type"))&&!part.optString("text").isEmpty()){
-     answerReplaced=answer.replace(contentKey,part.optString("text"));
+    if(part!=null){
+     String partType=ReasoningText.nonNullString(part,"type");
+     if("output_text".equals(partType)){
+      String text=ReasoningText.nonNullString(part,"text");
+      if(!text.isEmpty()&&"response.content_part.done".equals(type))answerReplaced=answer.replace(contentKey,text);
+     }else if(ReasoningText.isReasoningType(partType)){
+      String value=ReasoningText.read(part);
+      if(!value.isEmpty())thoughtReplaced=thought.replace(reasoningContentKey,value);
+     }
     }
     break;
+   }
    case "response.reasoning_summary_text.delta":
-    thoughtDelta=thought.append(summaryKey,data.optString("delta"));
+    thoughtDelta=thought.append(summaryKey,ReasoningText.nonNullString(data,"delta"));
     thoughtReplaced=thoughtDelta==null;
     break;
-   case "response.reasoning_summary_text.done":
-    if(!data.optString("text").isEmpty())thoughtReplaced=thought.replace(summaryKey,data.optString("text"));
+   case "response.reasoning_summary_text.done":{
+    String text=ReasoningText.nonNullString(data,"text");
+    if(!text.isEmpty())thoughtReplaced=thought.replace(summaryKey,text);
     break;
+   }
+   case "response.reasoning_text.delta":
+   case "response.reasoning.delta":{
+    String rDelta=ReasoningText.nonNullString(data,"delta");
+    if(rDelta.isEmpty())rDelta=ReasoningText.read(data.opt("delta"));
+    thoughtDelta=thought.append(reasoningContentKey,rDelta);
+    thoughtReplaced=thoughtDelta==null;
+    break;
+   }
+   case "response.reasoning_text.done":
+   case "response.reasoning.done":{
+    String rText=ReasoningText.nonNullString(data,"text");
+    if(rText.isEmpty())rText=ReasoningText.read(data);
+    if(!rText.isEmpty())thoughtReplaced=thought.replace(reasoningContentKey,rText);
+    break;
+   }
    case "response.reasoning_summary_part.added":
-   case "response.reasoning_summary_part.done":
+   case "response.reasoning_summary_part.done":{
     String summary=ReasoningText.read(data.optJSONObject("part"));
     if(!summary.isEmpty())thoughtReplaced=thought.replace(summaryKey,summary);
     break;
+   }
    case "response.output_item.done":
     if(item!=null)replaceItem(output,item);
     break;
@@ -83,7 +117,7 @@ final class ResponseStream {
    case "response.incomplete":
    case "response.cancelled":
     if(response!=null){
-     if(ApiFailure.isProviderError(response,response.optString("status")))throw new IOException(ApiFailure.provider(data));
+     if(ApiFailure.isProviderError(response,ReasoningText.nonNullString(response,"status")))throw new IOException(ApiFailure.provider(data));
      JSONArray finalOutput=response.optJSONArray("output");
      for(int i=0;finalOutput!=null&&i<finalOutput.length();i++){
       JSONObject finalItem=finalOutput.optJSONObject(i);
@@ -101,12 +135,12 @@ final class ResponseStream {
   JSONArray output=response.optJSONArray("output");
   for(int i=0;output!=null&&i<output.length();i++){
    JSONObject item=output.optJSONObject(i);
-   if(item!=null&&"web_search_call".equals(item.optString("type"))){
+   if(item!=null&&"web_search_call".equals(ReasoningText.nonNullString(item,"type"))){
     searchCalled=true;
-    searchStatus=toolStatus(item.optString("status"));
+    searchStatus=toolStatus(ReasoningText.nonNullString(item,"status"));
    }
   }
-  if("incomplete".equals(response.optString("status"))&&searchCalled)searchStatus="内置搜索已调用 · 回复未完成";
+  if("incomplete".equals(ReasoningText.nonNullString(response,"status"))&&searchCalled)searchStatus="内置搜索已调用 · 回复未完成";
  }
 
  private static String toolStatus(String status){
@@ -121,20 +155,37 @@ final class ResponseStream {
  }
 
  private void replaceItem(int output,JSONObject item)throws IOException{
-  if("reasoning".equals(item.optString("type"))){
+  String itemType=ReasoningText.nonNullString(item,"type");
+  if("reasoning".equals(itemType)){
+   boolean found=false;
    JSONArray summaries=item.optJSONArray("summary");
    for(int i=0;summaries!=null&&i<summaries.length();i++){
     String value=ReasoningText.read(summaries.opt(i));
-    if(!value.isEmpty())thoughtReplaced|=thought.replace(key(output,i),value);
+    if(!value.isEmpty()){found=true;thoughtReplaced|=thought.replace(key(output,i),value);}
    }
-  }else if("message".equals(item.optString("type"))){
+   JSONArray content=item.optJSONArray("content");
+   for(int i=0;content!=null&&i<content.length();i++){
+    String value=ReasoningText.read(content.opt(i));
+    if(!value.isEmpty()){found=true;thoughtReplaced|=thought.replace(key(output,REASONING_TEXT_OFFSET+i),value);}
+   }
+   if(!found){
+    String direct=ReasoningText.delta(item);
+    if(direct.isEmpty())direct=ReasoningText.nonNullString(item,"text");
+    if(!direct.isEmpty())thoughtReplaced|=thought.replace(key(output,REASONING_TEXT_OFFSET),direct);
+   }
+  }else if("message".equals(itemType)){
    JSONArray content=item.optJSONArray("content");
    for(int i=0;content!=null&&i<content.length();i++){
     JSONObject part=content.optJSONObject(i);
     if(part==null)continue;
-    if("refusal".equals(part.optString("type")))throw new IOException("refusal：模型拒绝回答");
-    if("output_text".equals(part.optString("type"))&&!part.optString("text").isEmpty()){
-     answerReplaced|=answer.replace(key(output,i),part.optString("text"));
+    String partType=ReasoningText.nonNullString(part,"type");
+    if("refusal".equals(partType))throw new IOException("refusal：模型拒绝回答");
+    if("output_text".equals(partType)){
+     String text=ReasoningText.nonNullString(part,"text");
+     if(!text.isEmpty())answerReplaced|=answer.replace(key(output,i),text);
+    }else if(ReasoningText.isReasoningType(partType)){
+     String value=ReasoningText.read(part);
+     if(!value.isEmpty())thoughtReplaced|=thought.replace(key(output,REASONING_TEXT_OFFSET+i),value);
     }
    }
   }

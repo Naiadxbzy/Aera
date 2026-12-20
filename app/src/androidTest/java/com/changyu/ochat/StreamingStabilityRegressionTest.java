@@ -146,4 +146,48 @@ public class StreamingStabilityRegressionTest {
    });
   }
  }
+
+ @Test public void streamingMarkdownTableReusesTableViewAndNeverCollapsesHeight(){
+  try(ActivityScenario<MainActivity> scenario=ActivityScenario.launch(MainActivity.class)){
+   scenario.onActivity(a->{
+    Markwon markwon=MarkdownRenderer.create(a);
+    MarkdownMessageView view=new MarkdownMessageView(a,markwon);
+    view.setMessageId("stream-table-1");
+    int widthSpec=View.MeasureSpec.makeMeasureSpec(720,View.MeasureSpec.EXACTLY);
+    int heightSpec=View.MeasureSpec.makeMeasureSpec(0,View.MeasureSpec.UNSPECIFIED);
+
+    StringBuilder streamed=new StringBuilder("对比如下：\n\n| 模型 | 速度 | 质量 |\n| --- | :---: | ---: |");
+    view.setStreamingMarkdown(streamed.toString());
+    view.measure(widthSpec,heightSpec);
+    assertEquals(2,view.getChildCount());
+    assertTrue(view.getChildAt(1) instanceof MarkdownTableView);
+    View tableView=view.getChildAt(1);
+    int prevHeight=view.getMeasuredHeight();
+    assertTrue(prevHeight>0);
+
+    for(int r=1;r<=10;r++){
+     streamed.append("\n| 模型").append(r).append(" | 极快");
+     view.setStreamingMarkdown(streamed.toString());
+     view.measure(widthSpec,heightSpec);
+     assertSame("TableView must be reused on partial row "+r,tableView,view.getChildAt(1));
+     int midHeight=view.getMeasuredHeight();
+     assertTrue("Height must never collapse on partial row "+r,midHeight>=prevHeight);
+     prevHeight=midHeight;
+
+     streamed.append(" | **很稳** |");
+     view.setStreamingMarkdown(streamed.toString());
+     view.measure(widthSpec,heightSpec);
+     assertSame("TableView must be reused on complete row "+r,tableView,view.getChildAt(1));
+     int rowHeight=view.getMeasuredHeight();
+     assertTrue("Height must never collapse on complete row "+r,rowHeight>=prevHeight);
+     prevHeight=rowHeight;
+    }
+
+    view.setMarkdown(streamed.toString());
+    view.measure(widthSpec,heightSpec);
+    assertSame(tableView,view.getChildAt(1));
+    assertTrue(view.getMeasuredHeight()>0);
+   });
+  }
+ }
 }
